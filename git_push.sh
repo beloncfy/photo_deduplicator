@@ -65,6 +65,12 @@ CURRENT_BRANCH="$(git symbolic-ref --short -q HEAD || echo "")"
 # ---- 2. stage changes (respecting .gitignore) and check nothing private is included ------
 git add -A
 
+# Files that must never be published. They are also listed in .gitignore; this extra step
+# additionally removes one from the repository if it was pushed by mistake earlier
+# (your local copy stays untouched).
+NEVER_PUSH=("resume.sh")
+git rm -r -q --cached --ignore-unmatch -- "${NEVER_PUSH[@]}" >/dev/null 2>&1 || true
+
 PRIVATE_RE='(^|/)(\.env(\..*)?|id_(rsa|ed25519|ecdsa|dsa)(\.pub)?|.*\.pem|.*\.key|.*\.pfx|.*\.p12|.*\.db|.*\.db-(wal|shm)|dedup_report\.csv)$'
 BAD="$(git diff --cached --name-only --diff-filter=AM | grep -E "$PRIVATE_RE" || true)"
 if [ -n "$BAD" ]; then

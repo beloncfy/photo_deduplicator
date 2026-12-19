@@ -11,3 +11,6 @@ __pycache__/
 *.db-shm
 dedup_report.csv
 _Duplicates/
+
+# local helper files, never publish
+resume.sh
