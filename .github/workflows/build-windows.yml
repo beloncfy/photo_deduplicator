@@ -12,7 +12,15 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses the SHA-256 Git format, which actions/checkout cannot fetch, so check out with git.
+      - name: Check out the code
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch -q --depth=1 origin "${{ github.ref }}"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='checked out %h %s'
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
