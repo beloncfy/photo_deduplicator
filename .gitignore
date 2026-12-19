@@ -1,0 +1,13 @@
+# build output
+.venv/
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+# never commit personal photos or scan results
+*.db
+*.db-wal
+*.db-shm
+dedup_report.csv
+_Duplicates/

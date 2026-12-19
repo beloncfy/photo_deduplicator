@@ -1,0 +1,7 @@
+numpy>=1.24
+opencv-python-headless>=4.8,<5   # 4.x ships the Haar face/eye/smile models
+Pillow>=10.0
+pillow-heif>=0.16
+Send2Trash>=1.8
+customtkinter>=5.2,<6            # modern UI widgets
+pyinstaller>=6.0
