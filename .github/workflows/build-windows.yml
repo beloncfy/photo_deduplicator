@@ -5,6 +5,9 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: write   # lets the workflow create the GitHub Release
+
 jobs:
   build:
     runs-on: windows-latest
@@ -28,3 +31,15 @@ jobs:
         with:
           name: PhotoDeduplicator-windows
           path: dist/PhotoDeduplicator.exe
+      - name: Publish GitHub Release (only when a version tag such as v1.0.0 is pushed)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/PhotoDeduplicator.exe
+          generate_release_notes: true
+          body: |
+            **Photo Deduplicator** by [beloncfy](https://github.com/beloncfy) - keeps the best shot of similar photos and removes the duplicates. English and 简体中文.
+
+            **Download `PhotoDeduplicator.exe` below** and double-click it. No installation needed (Windows 10 / 11, 64-bit).
+
+            > Windows SmartScreen may warn about an unrecognised app because the program is not code-signed. Click **More info**, then **Run anyway**.
