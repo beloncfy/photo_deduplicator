@@ -23,7 +23,7 @@ cache keyed by file path + size + modified time, so re-scanning only analyses ne
 changed photos.
 
 Can also be used from the command line:
-    python dedup_core.py <folder> [--recursive] [--level normal] [--action report|move|recycle|delete]
+    python dedup_core.py <folder> [--recursive] [--level strict] [--action report|move|recycle|delete]
                                   [--no-cache] [--cache PATH]
 """
 
@@ -134,7 +134,8 @@ class PhotoInfo:
     color: Optional[np.ndarray] = None  # normalised 8x8 colour layout (64x3)
     metrics: Dict[str, float] = field(default_factory=dict)
     score: float = 0.0
-    reasons: str = ""
+    reasons: str = ""                 # English text (used by the CSV report / command line)
+    reason_keys: List[str] = field(default_factory=list)   # language-neutral keys, translated by the UI
     error: str = ""
     remove: bool = True  # for duplicates: the user can untick to keep it as well
     thumb: Optional[bytes] = None  # JPEG thumbnail (only kept in memory if no cache)
@@ -703,7 +704,8 @@ def score_group(members: List[PhotoInfo]) -> None:
     for idx, p in enumerate(members):
         p.score = 100.0 * sum(contrib[k][idx] for k in weights)
         top = sorted(weights, key=lambda k: contrib[k][idx] - weights[k] / total_w * 0.5, reverse=True)
-        p.reasons = ", ".join(LABELS[k] for k in top[:3] if contrib[k][idx] > weights[k] / total_w * 0.5)
+        p.reason_keys = [k for k in top[:3] if contrib[k][idx] > weights[k] / total_w * 0.5]
+        p.reasons = ", ".join(LABELS[k] for k in p.reason_keys)
 
 
 def _sort_key(p: PhotoInfo):
@@ -738,7 +740,7 @@ def build_groups(photos: List[PhotoInfo], adj: Dict[int, set]) -> List[Group]:
 ProgressCB = Callable[[int, int, str], None]
 
 
-def scan(folder: str, recursive: bool = False, level: str = "normal",
+def scan(folder: str, recursive: bool = False, level: str = "strict",
          progress: Optional[ProgressCB] = None,
          cancel: Optional[Callable[[], bool]] = None,
          cache: Optional[PhotoCache] = None) -> Tuple[List[Group], List[PhotoInfo], List[PhotoInfo]]:
@@ -886,7 +888,7 @@ def _cli():
     ap = argparse.ArgumentParser(description="Keep the best shot of similar photos, remove the rest.")
     ap.add_argument("folder")
     ap.add_argument("--recursive", action="store_true")
-    ap.add_argument("--level", choices=list(LEVELS), default="normal")
+    ap.add_argument("--level", choices=list(LEVELS), default="strict")
     ap.add_argument("--action", choices=["report", "move", "recycle", "delete"], default="report")
     ap.add_argument("--no-cache", action="store_true", help="do not use the SQLite cache")
     ap.add_argument("--cache", help=f"cache file (default: {default_cache_path()})")

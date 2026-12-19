@@ -6,11 +6,16 @@ Photo Deduplicator is a Windows app that scans a folder of photos (JPG, PNG, HEI
 
 Created by **[beloncfy](https://github.com/beloncfy)**.
 
+## Languages
+The app speaks **English** and **简体中文 (Simplified Chinese)**. Use the drop-down at the top right of the window to switch at any time; your folder, settings and results stay as they are. The choice is remembered (in `%LOCALAPPDATA%\PhotoDeduplicator\settings.json`). On first start the app uses Chinese if your Windows language is Chinese, otherwise English.
+
+To add another language, copy the `"en"` block in `i18n.py`, translate the texts, and add the language to `LANGUAGES`.
+
 ## How to use
 1. **Choose a folder.** Turn on *Include subfolders* if you want subfolders scanned too.
 2. **How similar?** Pick a level, then click **Scan photos**.
-   * **Strict**: only exact or near-identical copies.
-   * **Normal** (default): also resized and re-saved copies, and small exposure differences.
+   * **Strict** (default): only exact or near-identical copies.
+   * **Normal**: also resized and re-saved copies, and small exposure differences.
    * **Loose**: also burst shots with small changes in pose or framing.
 3. **Review** the gallery:
    * **BEST SHOT** (green): the photo that is kept, with the reasons it won.
@@ -57,7 +62,7 @@ A photo is only removed if it is directly similar to the photo being kept. Unrea
 
 ## Command line (optional)
 ```
-python dedup_core.py "D:\Photos" --recursive --level normal --action report   # preview only
+python dedup_core.py "D:\Photos" --recursive --level strict --action report   # preview only
 python dedup_core.py "D:\Photos" --action move                                  # move duplicates
 ```
 

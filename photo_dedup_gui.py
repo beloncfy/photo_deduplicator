@@ -15,6 +15,7 @@ from __future__ import annotations
 import io
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -27,9 +28,9 @@ import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 import dedup_core as core
+import i18n
+from i18n import tr, trn
 
-APP_NAME = "Photo Deduplicator"
-APP_TAGLINE = "Keep the best photo. Remove the rest."
 APP_AUTHOR = "beloncfy"
 APP_URL = "https://github.com/beloncfy"
 
@@ -63,17 +64,13 @@ CARD_PAD_Y = 14         # gap below every gallery card
 # Mouse-wheel speed: CustomTkinter moves 20 "units" per wheel notch and, on Windows, a unit is
 # only 1 pixel (so a notch scrolled just 20 px). 12 px per unit = 240 px per notch, about one row.
 SCROLL_PX_PER_UNIT = 12
-LEVEL_NAMES = {"Strict": "strict", "Normal": "normal", "Loose": "loose"}
-LEVEL_HINTS = {
-    "Strict": "Only exact or near-identical copies.",
-    "Normal": "Copies, resized and re-saved versions, small exposure changes.",
-    "Loose": "Also burst shots with small pose or framing changes.",
-}
-ACTIONS = {
-    f"Moved to {core.DUPLICATES_DIR_NAME} folder": "move",
-    "Sent to Recycle Bin": "recycle",
-    "Deleted permanently": "delete",
-}
+LEVEL_KEYS = ("strict", "normal", "loose")
+ACTION_KEYS = ("move", "recycle", "delete")
+# Fonts with Chinese glyphs for the Chinese interface (the default UI font has none)
+ZH_FONT_WIN, ZH_FONT_OTHER = "Microsoft YaHei UI", "Noto Sans CJK SC"
+# Engine progress messages (English) -> translated
+_RE_FOUND = re.compile(r"^Found (\d+) photos$")
+_RE_CACHED = re.compile(r"^(\d+) photos loaded from cache, analysing (\d+)\.\.\.$")
 
 
 def human_size(n: float) -> str:
@@ -85,7 +82,12 @@ def human_size(n: float) -> str:
 
 
 def _badge_font(size: int):
-    for name in ("segoeuib.ttf", "seguisym.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"):
+    names = []
+    if i18n.get_language() == "zh":
+        names += ["msyhbd.ttc", "msyh.ttc", "simhei.ttf", "NotoSansCJK-Bold.ttc", "NotoSansCJK-Medium.ttc",
+                  "NotoSansCJKsc-Bold.otf", "wqy-microhei.ttc"]
+    names += ["segoeuib.ttf", "seguisym.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"]
+    for name in names:
         try:
             return ImageFont.truetype(name, size)
         except Exception:
@@ -96,17 +98,27 @@ def _badge_font(size: int):
 _BADGE_FONT = None
 
 
-def compose_tile_image(base: Image.Image, state: str) -> Image.Image:
-    """Rounded thumbnail with a status pill drawn on top."""
+def _get_badge_font():
     global _BADGE_FONT
     if _BADGE_FONT is None:
         _BADGE_FONT = _badge_font(13)
+    return _BADGE_FONT
+
+
+def reset_badge_font():
+    global _BADGE_FONT
+    _BADGE_FONT = None
+
+
+def compose_tile_image(base: Image.Image, state: str) -> Image.Image:
+    """Rounded thumbnail with a status pill drawn on top."""
+    font = _get_badge_font()
     img = base.copy()
     if state in BADGE_RGB:
-        text = {"best": "BEST SHOT", "remove": "REMOVE", "keep": "KEEP"}[state]
+        text = tr("badge." + state)
         d = ImageDraw.Draw(img)
         try:
-            l, t, r, b = d.textbbox((0, 0), text, font=_BADGE_FONT)
+            l, t, r, b = d.textbbox((0, 0), text, font=font)
         except Exception:
             l, t, r, b = 0, 0, 7 * len(text), 12
         star = 18 if state == "best" else 0
@@ -118,7 +130,7 @@ def compose_tile_image(base: Image.Image, state: str) -> Image.Image:
             pts = [(cx + (ro if i % 2 == 0 else ri) * math.sin(i * math.pi / 5),
                     cy - (ro if i % 2 == 0 else ri) * math.cos(i * math.pi / 5)) for i in range(10)]
             d.polygon(pts, fill="white")
-        d.text((21 + star - l, 10 + (h - (b - t)) // 2 - t), text, font=_BADGE_FONT, fill="white")
+        d.text((21 + star - l, 10 + (h - (b - t)) // 2 - t), text, font=font, fill="white")
     return img
 
 
@@ -126,7 +138,8 @@ def rounded_thumb(src: Optional[Image.Image], w: int = THUMB_W, h: int = THUMB_H
     """Cover-crop to w x h with rounded corners (transparent outside)."""
     if src is None:
         img = Image.new("RGBA", (w, h), (128, 128, 128, 60))
-        ImageDraw.Draw(img).text((w // 2 - 30, h // 2 - 6), "no preview", fill=(140, 140, 140))
+        ImageDraw.Draw(img).text((w // 2 - 30, h // 2 - 6), tr("tile.nopreview"), fill=(140, 140, 140),
+                                 font=_get_badge_font())
     else:
         img = ImageOps.fit(src.convert("RGB"), (w, h), Image.LANCZOS).convert("RGBA")
     mask = Image.new("L", (w * 2, h * 2), 0)
@@ -140,19 +153,14 @@ class App(ctk.CTk):
     def __init__(self):
         ctk.set_appearance_mode("system")
         ctk.set_default_color_theme("blue")
+        i18n.set_language(i18n.initial_language())
         super().__init__(fg_color=BG)
-        self.title(f"{APP_NAME}  —  by {APP_AUTHOR}")
+        self._set_title()
         self.geometry("1360x860")
         self.minsize(1000, 660)
 
-        self.f_logo = ctk.CTkFont(size=21, weight="bold")
-        self.f_h1 = ctk.CTkFont(size=22, weight="bold")
-        self.f_h2 = ctk.CTkFont(size=15, weight="bold")
-        self.f_step = ctk.CTkFont(size=12, weight="bold")
-        self.f_body = ctk.CTkFont(size=13)
-        self.f_small = ctk.CTkFont(size=11)
-        self.f_stat = ctk.CTkFont(size=24, weight="bold")
-        self.f_btn = ctk.CTkFont(size=14, weight="bold")
+        self._default_family = ctk.CTkFont().cget("family")
+        self._make_fonts()
 
         self.q: "queue.Queue" = queue.Queue()
         self.folder = ""
@@ -181,6 +189,11 @@ class App(ctk.CTk):
         self._end_lbl: Optional[ctk.CTkLabel] = None
         self.busy = False
         self.cancel_flag = False
+        self.sidebar: Optional[ctk.CTkFrame] = None
+        self._status_spec = None          # (text key or function, kwargs) of the status line
+        self._status_progress = 0.0
+        self._banner_spec = None          # (text key or function, kind, kwargs) of the banner
+        self._cancelled_view = False
         # (folder, include-subfolders) of the last scan. Same values -> "rescan" that reuses
         # the SQLite data; anything else -> new scan with a fresh database file.
         self._scan_ctx: Optional[Tuple[str, bool]] = None
@@ -205,9 +218,66 @@ class App(ctk.CTk):
         self.after(100, self._poll)
         self.after(300, self._pump)
 
+    # ============================================================ fonts / title / language
+    def _font_family(self) -> str:
+        if i18n.get_language() == "zh":
+            return ZH_FONT_WIN if sys.platform.startswith("win") else ZH_FONT_OTHER
+        return self._default_family
+
+    def _make_fonts(self):
+        fam = self._font_family()
+        self.f_logo = ctk.CTkFont(family=fam, size=21, weight="bold")
+        self.f_h1 = ctk.CTkFont(family=fam, size=22, weight="bold")
+        self.f_h2 = ctk.CTkFont(family=fam, size=15, weight="bold")
+        self.f_step = ctk.CTkFont(family=fam, size=12, weight="bold")
+        self.f_body = ctk.CTkFont(family=fam, size=13)
+        self.f_small = ctk.CTkFont(family=fam, size=11)
+        self.f_stat = ctk.CTkFont(family=fam, size=24, weight="bold")
+        self.f_btn = ctk.CTkFont(family=fam, size=14, weight="bold")
+
+    def _apply_font_family(self):
+        fam = self._font_family()
+        for f in (self.f_logo, self.f_h1, self.f_h2, self.f_step, self.f_body, self.f_small, self.f_stat,
+                  self.f_btn):
+            f.configure(family=fam)
+
+    def _set_title(self):
+        self.title(tr("app.title", name=tr("app.name"), author=APP_AUTHOR))
+
+    def _change_language(self, label: str):
+        """Switch the interface language: the sidebar is rebuilt, everything else is refreshed in place."""
+        code = next((c for c, name in i18n.LANGUAGES.items() if name == label), None)
+        if code is None or code == i18n.get_language():
+            return
+        if self.busy:  # do not change texts under a running scan / removal
+            self.opt_lang.set(i18n.LANGUAGES[i18n.get_language()])
+            return
+        level, action, sub = self._level_key(), self._action_key(), bool(self.sw_sub.get())
+        i18n.set_language(code)
+        i18n.save_language(code)
+        self._close_preview()
+        reset_badge_font()
+        self._bases.clear()
+        self._apply_font_family()
+        self._set_title()
+        self.sidebar.destroy()
+        self._build_sidebar(level=level, action=action, sub=sub)
+        for key, lbl in self.stat_lbls.items():
+            lbl.configure(text=tr("stat." + key))
+        self._reshow_status_and_banner()
+        self._refresh()
+        if self.groups or self.uniques or self.failed:
+            self._rebuild(page=self._cur_page)
+        elif self._cancelled_view:
+            self._empty_state(*self._cancelled_texts())
+        elif self._scan_ctx is not None:
+            self._rebuild(0)
+        else:
+            self._show_start_state()
+
     # ================================================================= sidebar
-    def _build_sidebar(self):
-        sb = ctk.CTkFrame(self, width=320, corner_radius=0, fg_color=SIDEBAR, border_width=0)
+    def _build_sidebar(self, level: str = "strict", action: str = "move", sub: bool = False):
+        sb = self.sidebar = ctk.CTkFrame(self, width=320, corner_radius=0, fg_color=SIDEBAR, border_width=0)
         sb.grid(row=0, column=0, sticky="nsw")
         sb.pack_propagate(False)
         px = 26
@@ -215,35 +285,39 @@ class App(ctk.CTk):
         logo = ctk.CTkFrame(sb, fg_color="transparent")
         logo.pack(fill="x", padx=px, pady=(22, 0))
         ctk.CTkLabel(logo, text="◆", font=self.f_logo, text_color=ACCENT).pack(side="left")
-        ctk.CTkLabel(logo, text=f"  {APP_NAME}", font=self.f_logo, text_color=TEXT).pack(side="left")
-        ctk.CTkLabel(sb, text=APP_TAGLINE, font=self.f_body, text_color=MUTED, anchor="w").pack(
+        ctk.CTkLabel(logo, text=f"  {tr('app.name')}", font=self.f_logo, text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(sb, text=tr("app.tagline"), font=self.f_body, text_color=MUTED, anchor="w").pack(
             fill="x", padx=px, pady=(0, 18))
 
         # --- step 1: folder
-        self._step(sb, "1", "Choose a folder", px)
-        self.btn_folder = ctk.CTkButton(sb, text="Choose folder…", height=40, corner_radius=10,
+        self._step(sb, "1", tr("step1"), px)
+        self.btn_folder = ctk.CTkButton(sb, text=tr("btn.folder"), height=40, corner_radius=10,
                                         font=self.f_btn, fg_color=TILE, hover_color=BORDER,
                                         text_color=TEXT, border_width=1, border_color=BORDER,
                                         command=self._choose_folder)
         self.btn_folder.pack(fill="x", padx=px, pady=(8, 6))
-        self.lbl_folder = ctk.CTkLabel(sb, text="No folder selected", font=self.f_small, text_color=MUTED,
+        self.lbl_folder = ctk.CTkLabel(sb, text=self.folder or tr("folder.none"), font=self.f_small,
+                                       text_color=TEXT if self.folder else MUTED,
                                        anchor="w", justify="left", wraplength=260)
         self.lbl_folder.pack(fill="x", padx=px)
-        self.sw_sub = ctk.CTkSwitch(sb, text="Include subfolders", font=self.f_body, progress_color=ACCENT)
+        self.sw_sub = ctk.CTkSwitch(sb, text=tr("sw.sub"), font=self.f_body, progress_color=ACCENT)
+        if sub:
+            self.sw_sub.select()
         self.sw_sub.pack(anchor="w", padx=px, pady=(8, 16))
 
         # --- step 2: similarity + scan
-        self._step(sb, "2", "How similar?", px)
-        self.seg_level = ctk.CTkSegmentedButton(sb, values=list(LEVEL_NAMES), height=34, font=self.f_body,
+        self._step(sb, "2", tr("step2"), px)
+        self._level_labels = {tr(f"level.{k}"): k for k in LEVEL_KEYS}
+        self.seg_level = ctk.CTkSegmentedButton(sb, values=list(self._level_labels), height=34, font=self.f_body,
                                                 selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
                                                 command=self._on_level_change)
-        self.seg_level.set("Normal")
+        self.seg_level.set(tr(f"level.{level}"))
         self.seg_level.pack(fill="x", padx=px, pady=(8, 4))
-        self.lbl_hint = ctk.CTkLabel(sb, text=LEVEL_HINTS["Normal"], font=self.f_small, text_color=MUTED,
+        self.lbl_hint = ctk.CTkLabel(sb, text=tr(f"level.hint.{level}"), font=self.f_small, text_color=MUTED,
                                      anchor="w", justify="left", wraplength=260)
         self.lbl_hint.pack(fill="x", padx=px, pady=(0, 12))
 
-        self.btn_scan = ctk.CTkButton(sb, text="Scan photos", height=46, corner_radius=12, font=self.f_btn,
+        self.btn_scan = ctk.CTkButton(sb, text=tr("btn.scan"), height=46, corner_radius=12, font=self.f_btn,
                                       fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self._scan_clicked)
         self.btn_scan.pack(fill="x", padx=px)
         self.pb = ctk.CTkProgressBar(sb, height=6, corner_radius=3, progress_color=ACCENT)
@@ -256,30 +330,38 @@ class App(ctk.CTk):
         bottom.pack(side="bottom", fill="x", padx=px, pady=(0, 16))
         foot = ctk.CTkFrame(bottom, fg_color="transparent")
         foot.pack(side="bottom", fill="x", pady=(14, 0))
-        self.sw_dark = ctk.CTkSwitch(foot, text="Dark mode", font=self.f_small, progress_color=ACCENT,
+        self.sw_dark = ctk.CTkSwitch(foot, text=tr("dark"), font=self.f_small, progress_color=ACCENT,
                                      command=lambda: ctk.set_appearance_mode(
                                          "dark" if self.sw_dark.get() else "light"))
         if ctk.get_appearance_mode() == "Dark":
             self.sw_dark.select()
         self.sw_dark.pack(side="left")
-        credit = ctk.CTkLabel(foot, text=f"Made by {APP_AUTHOR}", font=self.f_small,
+        credit = ctk.CTkLabel(foot, text=tr("credit", author=APP_AUTHOR), font=self.f_small,
                               text_color=MUTED, cursor="hand2")
         credit.pack(side="right")
         credit.bind("<Button-1>", lambda e: self._open_path(APP_URL))
-        self.btn_remove = ctk.CTkButton(bottom, text="Remove duplicates", height=50, corner_radius=12,
+        self.btn_remove = ctk.CTkButton(bottom, text=tr("btn.remove"), height=50, corner_radius=12,
                                         font=self.f_btn, fg_color=RED, hover_color=RED_HOVER,
                                         command=self._remove_clicked)
         self.btn_remove.pack(side="bottom", fill="x")
-        self.opt_action = ctk.CTkOptionMenu(bottom, values=list(ACTIONS), height=36, corner_radius=10,
+        self._action_labels = {tr(f"action.{k}", folder=core.DUPLICATES_DIR_NAME): k for k in ACTION_KEYS}
+        self.opt_action = ctk.CTkOptionMenu(bottom, values=list(self._action_labels), height=36, corner_radius=10,
                                             font=self.f_body, fg_color=TILE, button_color=BORDER,
                                             button_hover_color=MUTED, text_color=TEXT,
                                             dropdown_font=self.f_body)
+        self.opt_action.set(tr(f"action.{action}", folder=core.DUPLICATES_DIR_NAME))
         self.opt_action.pack(side="bottom", fill="x", pady=(6, 10))
-        ctk.CTkLabel(bottom, text="Duplicates will be", font=self.f_small, text_color=MUTED,
+        ctk.CTkLabel(bottom, text=tr("action.label"), font=self.f_small, text_color=MUTED,
                      anchor="w").pack(side="bottom", fill="x")
         step3 = ctk.CTkFrame(bottom, fg_color="transparent")
         step3.pack(side="bottom", fill="x", pady=(0, 6))
-        self._step(step3, "3", "Clean up", 0)
+        self._step(step3, "3", tr("step3"), 0)
+
+    def _level_key(self) -> str:
+        return self._level_labels.get(self.seg_level.get(), "strict")
+
+    def _action_key(self) -> str:
+        return self._action_labels.get(self.opt_action.get(), "move")
 
     def _step(self, parent, num, title, px):
         row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -297,32 +379,34 @@ class App(ctk.CTk):
 
         head = ctk.CTkFrame(main, fg_color="transparent")
         head.grid(row=0, column=0, sticky="ew")
-        self.lbl_title = ctk.CTkLabel(head, text="Review", font=self.f_h1, text_color=TEXT)
+        self.lbl_title = ctk.CTkLabel(head, text=tr("header.review"), font=self.f_h1, text_color=TEXT)
         self.lbl_title.pack(side="left")
-        ctk.CTkLabel(head, text="Scroll  ·  PageUp / PageDown  ·  Home / End", font=self.f_small,
-                     text_color=MUTED).pack(side="right")
+        self.opt_lang = ctk.CTkOptionMenu(head, values=list(i18n.LANGUAGES.values()), width=130, height=32,
+                                          corner_radius=10, font=self.f_body, fg_color=CARD,
+                                          button_color=BORDER, button_hover_color=MUTED, text_color=TEXT,
+                                          dropdown_font=self.f_body, command=self._change_language)
+        self.opt_lang.set(i18n.LANGUAGES[i18n.get_language()])
+        self.opt_lang.pack(side="right")
 
         stats = ctk.CTkFrame(main, fg_color="transparent")
         stats.grid(row=1, column=0, sticky="ew", pady=(16, 12))
-        self.stat_vals = {}
-        for i, (key, label, color) in enumerate((("photos", "Photos scanned", TEXT),
-                                                 ("groups", "Similar groups", ACCENT),
-                                                 ("remove", "Duplicates to remove", RED),
-                                                 ("space", "Space to free", GREEN))):
+        self.stat_vals, self.stat_lbls = {}, {}
+        for i, (key, color) in enumerate((("photos", TEXT), ("groups", ACCENT), ("remove", RED), ("space", GREEN))):
             stats.grid_columnconfigure(i, weight=1, uniform="s")
             c = ctk.CTkFrame(stats, fg_color=CARD, corner_radius=14, border_width=1, border_color=BORDER)
             c.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0 if i == 3 else 6))
             v = ctk.CTkLabel(c, text="–", font=self.f_stat, text_color=color, anchor="w")
             v.pack(fill="x", padx=18, pady=(14, 0))
-            ctk.CTkLabel(c, text=label, font=self.f_small, text_color=MUTED, anchor="w").pack(
-                fill="x", padx=18, pady=(0, 14))
+            lbl = ctk.CTkLabel(c, text=tr("stat." + key), font=self.f_small, text_color=MUTED, anchor="w")
+            lbl.pack(fill="x", padx=18, pady=(0, 14))
+            self.stat_lbls[key] = lbl
             self.stat_vals[key] = v
 
         self.banner = ctk.CTkFrame(main, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER)
         self.banner_lbl = ctk.CTkLabel(self.banner, text="", font=self.f_body, anchor="w", justify="left")
         self.banner_lbl.pack(side="left", fill="x", expand=True, padx=16, pady=10)
         ctk.CTkButton(self.banner, text="✕", width=30, height=30, fg_color="transparent", hover_color=TILE,
-                      text_color=MUTED, command=lambda: self.banner.grid_remove()).pack(side="right", padx=8)
+                      text_color=MUTED, command=self._hide_banner).pack(side="right", padx=8)
 
         self.gallery = ctk.CTkScrollableFrame(main, fg_color="transparent", corner_radius=0,
                                               scrollbar_button_color=BORDER)
@@ -346,9 +430,13 @@ class App(ctk.CTk):
         self.chips.pack(side="left", expand=True, pady=3)
         self.pager.grid_remove()
 
-        self._empty_state("Find your best shots",
-                          "Choose a folder on the left and press  Scan photos.\n"
-                          "The best photo of every group is marked green, duplicates red.")
+        self._show_start_state()
+
+    def _show_start_state(self):
+        self._empty_state(tr("empty.start.title"), tr("empty.start.text"))
+
+    def _cancelled_texts(self):
+        return tr("empty.cancelled.title"), tr("empty.cancelled.text")
 
     def _empty_state(self, title, text):
         self._clear_gallery()
@@ -371,10 +459,29 @@ class App(ctk.CTk):
         self._s_lo = self._s_hi = 0
         self._end_lbl = None
 
-    def _show_banner(self, text, kind="info"):
+    @staticmethod
+    def _text(spec, kw) -> str:
+        return spec(**kw) if callable(spec) else tr(spec, **kw)
+
+    def _show_banner(self, spec, kind="info", **kw):
+        """spec: a translation key ("=text" for a literal) or a function returning the text."""
+        self._banner_spec = (spec, kind, kw)
         color = {"info": TEXT, "ok": GREEN, "error": RED}[kind]
-        self.banner_lbl.configure(text=text, text_color=color)
+        self.banner_lbl.configure(text=self._text(spec, kw), text_color=color)
         self.banner.grid(row=2, column=0, sticky="ew", pady=(0, 12))
+
+    def _hide_banner(self):
+        self._banner_spec = None
+        self.banner.grid_remove()
+
+    def _reshow_status_and_banner(self):
+        """After a language change: show the same status / banner again in the new language."""
+        if self._status_spec:
+            spec, kw = self._status_spec
+            self._set_status(spec, self._status_progress, **kw)
+        if self._banner_spec:
+            spec, kind, kw = self._banner_spec
+            self._show_banner(spec, kind, **kw)
 
     # ================================================================== state
     def _marked(self) -> List[core.PhotoInfo]:
@@ -390,35 +497,57 @@ class App(ctk.CTk):
         self.stat_vals["remove"].configure(text=str(len(marked)) if has else "–")
         self.stat_vals["space"].configure(text=human_size(size) if has else "–")
         if not has:
-            self.lbl_title.configure(text="Review")
+            self.lbl_title.configure(text=tr("header.review"))
         elif self.groups:
-            self.lbl_title.configure(text=f"{len(self.groups)} groups of similar photos")
+            self.lbl_title.configure(text=trn("title.groups", len(self.groups)))
         else:
-            self.lbl_title.configure(text="No duplicates found")
+            self.lbl_title.configure(text=tr("title.none"))
         if marked and not self.busy:
             self.btn_remove.configure(state="normal", fg_color=RED,
-                                      text=f"Remove {len(marked)} duplicates  ·  {human_size(size)}")
+                                      text=trn("btn.remove_n", len(marked), size=human_size(size)))
         else:
             self.btn_remove.configure(state="disabled", fg_color=TILE, text_color_disabled=MUTED,
-                                      text="Remove duplicates")
+                                      text=tr("btn.remove"))
         st = "disabled" if self.busy else "normal"
         self.btn_folder.configure(state=st)
         self.seg_level.configure(state=st)
         self.sw_sub.configure(state=st)
-        self.btn_scan.configure(text="Cancel scan" if self.busy else "Scan photos",
+        self.opt_lang.configure(state=st)
+        self.btn_scan.configure(text=tr("btn.cancel") if self.busy else tr("btn.scan"),
                                 fg_color=MUTED if self.busy else ACCENT)
 
-    def _set_status(self, text, progress: Optional[float] = None):
-        self.lbl_status.configure(text=text)
+    def _set_status(self, spec, progress: Optional[float] = None, **kw):
+        """spec: a translation key ("=text" for a literal) or a function returning the text."""
+        self._status_spec = (spec, kw)
+        if progress is not None:
+            self._status_progress = progress
+        self.lbl_status.configure(text=self._text(spec, kw))
         if not self.lbl_status.winfo_ismapped():
             self.pb.pack(fill="x", padx=26, pady=(10, 4))
             self.lbl_status.pack(fill="x", padx=26)
         if progress is not None:
             self.pb.set(progress)
 
+    @staticmethod
+    def _progress_text(msg: str) -> str:
+        """The engine reports progress in English; translate its few fixed messages."""
+        m = _RE_FOUND.match(msg)
+        if m:
+            return tr("prog.found", n=m.group(1))
+        m = _RE_CACHED.match(msg)
+        if m:
+            return tr("prog.cached", cached=m.group(1), todo=m.group(2))
+        if msg == "Grouping similar photos...":
+            return tr("prog.grouping")
+        return msg  # a file name
+
+    @staticmethod
+    def _reasons_text(p) -> str:
+        return tr("reason.sep").join(tr("reason." + k) for k in p.reason_keys)
+
     # =================================================================== scan
     def _choose_folder(self):
-        d = filedialog.askdirectory(title="Choose a photo folder")
+        d = filedialog.askdirectory(title=tr("folder.dialog"))
         if d:
             self.set_folder(d)
 
@@ -429,12 +558,12 @@ class App(ctk.CTk):
     def _scan_clicked(self):
         if self.busy:
             self.cancel_flag = True
-            self._set_status("Cancelling…")
+            self._set_status("status.cancelling")
         else:
             self._scan()
 
     def _on_level_change(self, value):
-        self.lbl_hint.configure(text=LEVEL_HINTS[value])
+        self.lbl_hint.configure(text=tr("level.hint." + self._level_labels[value]))
         # Already scanned this folder: regroup right away (fast, the analysis is reused).
         if not self.busy and self.n_scanned and self._ctx() == self._scan_ctx:
             self._scan()
@@ -444,11 +573,12 @@ class App(ctk.CTk):
 
     def _scan(self):
         if not self.folder or not os.path.isdir(self.folder):
-            self._show_banner("Choose a photo folder first.", "error")
+            self._show_banner("banner.choose_folder", "error")
             return
-        self.banner.grid_remove()
+        self._hide_banner()
         self._close_preview()
-        level = LEVEL_NAMES[self.seg_level.get()]
+        self._cancelled_view = False
+        level = self._level_key()
         rec = bool(self.sw_sub.get())
         ctx = self._ctx()
         rescan = ctx == self._scan_ctx
@@ -469,10 +599,11 @@ class App(ctk.CTk):
         self.busy = True
         self._refresh()
         if rescan:
-            self._empty_state("Regrouping…", f"Using “{self.seg_level.get()}” similarity with the saved analysis.")
+            self._empty_state(tr("empty.regroup.title"),
+                              tr("empty.regroup.text", level=self.seg_level.get()))
         else:
-            self._empty_state("Scanning…", "Checking sharpness, exposure, faces and composition of every photo.")
-        self._set_status("Starting…", 0)
+            self._empty_state(tr("empty.scanning.title"), tr("empty.scanning.text"))
+        self._set_status("status.starting", 0)
         folder = self.folder
 
         def work():
@@ -498,7 +629,8 @@ class App(ctk.CTk):
                 item = self.q.get_nowait()
                 if item[0] == "progress":
                     _, k, n, msg = item
-                    self._set_status(f"{k} of {n}  ·  {msg}", k / n if n else 1)
+                    self._set_status("status.progress", k / n if n else 1, k=k, n=n,
+                                     msg=self._progress_text(msg))
                 elif item[0] == "scan_done":
                     self._scan_done(*item[1:])
                 elif item[0] == "apply_done":
@@ -507,12 +639,12 @@ class App(ctk.CTk):
                     self.busy = False
                     self._refresh()
                     if item[1] == "Cancelled":
-                        self._set_status("Scan cancelled.")
-                        self._empty_state("Scan cancelled",
-                                          "Press  Scan photos  to continue where you left off.")
+                        self._cancelled_view = True
+                        self._set_status("status.cancelled")
+                        self._empty_state(*self._cancelled_texts())
                     else:
-                        self._set_status("Something went wrong.")
-                        self._show_banner(item[1], "error")
+                        self._set_status("status.error")
+                        self._show_banner("=" + item[1], "error")
         except Exception as e:
             if not isinstance(e, queue.Empty):
                 print("ui error:", e, file=sys.stderr)
@@ -524,10 +656,9 @@ class App(ctk.CTk):
         members = {id(p) for g in groups for p in g.members}
         self.uniques = [p for p in ok if id(p) not in members]
         self.n_scanned = len(ok)
-        status = f"Done. {len(ok)} photos scanned."
-        if failed:
-            status += f" {len(failed)} could not be read and were skipped."
-        self._set_status(status, 1)
+        n_ok, n_failed = len(ok), len(failed)
+        self._set_status(lambda: trn("status.done", n_ok) + (
+            "  " + tr("status.failed", f=n_failed) if n_failed else ""), 1)
         self._refresh()
         self._rebuild()
 
@@ -695,7 +826,7 @@ class App(ctk.CTk):
 
     def _end_marker(self):
         if self._end_lbl is None:
-            self._end_lbl = ctk.CTkLabel(self.gallery, text="—  end of list  —", font=self.f_small,
+            self._end_lbl = ctk.CTkLabel(self.gallery, text=tr("list.end"), font=self.f_small,
                                          text_color=MUTED)
             self._end_lbl.pack(pady=(4, 16))
 
@@ -706,10 +837,7 @@ class App(ctk.CTk):
         self._secs = self._sections()
         self._compute_pages()
         if not self._secs:
-            if self.n_scanned:
-                self._empty_state("No photos found",
-                                  "This folder has no JPG, PNG or HEIC photos.\n"
-                                  "Tick  Include subfolders  to search inside folders too.")
+            self._empty_state(tr("empty.nophotos.title"), tr("empty.nophotos.text"))
             return
         page = max(0, min(page, len(self._pages) - 1))
         self._cur_page = page
@@ -869,15 +997,17 @@ class App(ctk.CTk):
             self._pager_key = None
             return
         lo, hi = self._sec_page[self._s_lo], self._sec_page[self._s_hi - 1]
-        key = (n, self._cur_page, lo, hi)
+        key = (n, self._cur_page, lo, hi, i18n.get_language())
         if key == self._pager_key:
             return
         self._pager_key = key
         self.pager.grid()
         cur = self._cur_page
         a = self._page_first[cur]
-        self.lbl_range.configure(text=f"Photos {a + 1}–{a + self._page_count[cur]} of {self._total_photos}")
-        self.lbl_loaded.configure(text=f"Pages {lo + 1}–{hi + 1} loaded" if hi > lo else f"Page {lo + 1} loaded")
+        self.lbl_range.configure(text=tr("pager.range", a=a + 1, b=a + self._page_count[cur],
+                                         total=self._total_photos))
+        self.lbl_loaded.configure(text=tr("pager.loaded_many", lo=lo + 1, hi=hi + 1) if hi > lo
+                                  else tr("pager.loaded_one", lo=lo + 1))
         for w in self.chips.winfo_children():
             w.destroy()
 
@@ -936,16 +1066,16 @@ class App(ctk.CTk):
     @staticmethod
     def _group_subtitle(g: core.Group) -> str:
         n_rm = sum(1 for p in g.others if p.remove)
-        s = f"{len(g.members)} similar photos  ·  keeping the best"
+        s = tr("group.sub", total=len(g.members))
         if n_rm:
-            s += f"  ·  removing {n_rm}"
+            s += tr("group.sub.rm", n=n_rm)
         if n_rm < len(g.others):
-            s += f"  ·  also keeping {len(g.others) - n_rm}"
+            s += tr("group.sub.keep", n=len(g.others) - n_rm)
         return s
 
     def _group_card(self, gi: int):
         g = self.groups[gi]
-        _, grid, sub = self._card(f"Group {gi + 1}", self._group_subtitle(g))
+        _, grid, sub = self._card(tr("group.title", n=gi + 1), self._group_subtitle(g))
         self._group_views[id(g)] = (grid, sub)
         self._cur_gid = id(g)
         self._fill_group(grid, sub, g)
@@ -968,13 +1098,13 @@ class App(ctk.CTk):
             self._tile(grid, p, k, g)
 
     def _unique_card(self, a, b):
-        _, grid, _ = self._card("Unique photos", f"no similar photo found  ·  always kept  ·  {a + 1}–{b} of "
-                                                 f"{len(self.uniques)}")
+        _, grid, _ = self._card(tr("unique.title"),
+                                tr("unique.sub", a=a + 1, b=b, total=len(self.uniques)))
         for k, p in enumerate(self.uniques[a:b]):
             self._tile(grid, p, k, None)
 
     def _failed_card(self):
-        _, grid, _ = self._card(f"Unreadable files ({len(self.failed)})", "skipped and left untouched")
+        _, grid, _ = self._card(tr("failed.title", n=len(self.failed)), tr("failed.sub"))
         for p in self.failed[:200]:
             ctk.CTkLabel(grid, text=f"{os.path.relpath(p.path, self.folder)}   —   {p.error}",
                          font=self.f_small, text_color=MUTED, anchor="w").pack(fill="x", padx=6)
@@ -1005,22 +1135,22 @@ class App(ctk.CTk):
         ctk.CTkLabel(tile, text=name, font=self.f_body, text_color=TEXT, anchor="w").pack(fill="x", padx=12)
         meta = f"{p.width}×{p.height}  ·  {human_size(p.file_size)}"
         if g is not None:
-            meta = f"Score {p.score:.0f}  ·  " + meta
+            meta = tr("tile.score", s=f"{p.score:.0f}") + "  ·  " + meta
         ctk.CTkLabel(tile, text=meta, font=self.f_small, text_color=MUTED, anchor="w").pack(fill="x", padx=12)
 
         if state == "best":
-            ctk.CTkLabel(tile, text=p.reasons or "best overall", font=self.f_small, text_color=GREEN,
+            ctk.CTkLabel(tile, text=self._reasons_text(p) or tr("tile.best_overall"), font=self.f_small, text_color=GREEN,
                          anchor="w", justify="left", wraplength=self._tw).pack(fill="x", padx=12, pady=(0, 10))
         elif state in ("remove", "keep"):
             row = ctk.CTkFrame(tile, fg_color="transparent")
             row.pack(fill="x", padx=10, pady=(4, 10))
-            cb = ctk.CTkCheckBox(row, text="Remove", font=self.f_small, width=20, checkbox_width=18,
+            cb = ctk.CTkCheckBox(row, text=tr("tile.remove"), font=self.f_small, width=20, checkbox_width=18,
                                  checkbox_height=18, corner_radius=5, fg_color=RED, hover_color=RED_HOVER,
                                  command=lambda: self._toggle(p, bool(cb.get()), g))
             if p.remove:
                 cb.select()
             cb.pack(side="left")
-            ctk.CTkButton(row, text="Set as best", width=96, height=28, corner_radius=8, font=self.f_small,
+            ctk.CTkButton(row, text=tr("tile.setbest"), width=96, height=28, corner_radius=8, font=self.f_small,
                           fg_color="transparent", hover_color=BORDER, text_color=TEXT, border_width=1,
                           border_color=BORDER, command=lambda: self._make_best(g, p)).pack(side="right")
         else:
@@ -1054,8 +1184,8 @@ class App(ctk.CTk):
             return
         old = g.best
         g.others = [old] + [o for o in g.others if o is not p]
-        old.remove, old.reasons = True, ""
-        g.best, p.remove, p.reasons = p, False, "chosen by you"
+        old.remove, old.reasons, old.reason_keys = True, "", []
+        g.best, p.remove, p.reasons, p.reason_keys = p, False, "chosen by you", ["manual"]
         self._refresh_group(g)
         self._refresh()
 
@@ -1129,33 +1259,33 @@ class App(ctk.CTk):
         bar = ctk.CTkFrame(win, fg_color="transparent")
         bar.pack(pady=(0, 6))
         chk_var = ctk.BooleanVar(value=True)
-        chk = ctk.CTkCheckBox(bar, text="Remove this photo", variable=chk_var, font=self.f_body,
+        chk = ctk.CTkCheckBox(bar, text=tr("pv.remove"), variable=chk_var, font=self.f_body,
                               checkbox_width=22, checkbox_height=22, corner_radius=6, fg_color=RED,
                               hover_color=RED_HOVER, command=lambda: toggle())
-        btn_best = ctk.CTkButton(bar, text="★  Set as best shot", height=38, corner_radius=10, font=self.f_btn,
+        btn_best = ctk.CTkButton(bar, text=tr("pv.setbest"), height=38, corner_radius=10, font=self.f_btn,
                                  fg_color=GREEN, hover_color=GREEN, command=lambda: make_best())
-        btn_view = ctk.CTkButton(bar, text="Open in photo viewer", height=38, corner_radius=10, font=self.f_body,
+        btn_view = ctk.CTkButton(bar, text=tr("pv.viewer"), height=38, corner_radius=10, font=self.f_body,
                                  fg_color=CARD, hover_color=TILE, text_color=TEXT, border_width=1,
                                  border_color=BORDER, command=lambda: self._open_path(photos[pv.idx].path))
-        btn_close = ctk.CTkButton(bar, text="Close", height=38, width=90, corner_radius=10, font=self.f_body,
+        btn_close = ctk.CTkButton(bar, text=tr("pv.close"), height=38, width=90, corner_radius=10, font=self.f_body,
                                   fg_color=CARD, hover_color=TILE, text_color=TEXT, border_width=1,
                                   border_color=BORDER, command=self._close_preview)
-        ctk.CTkLabel(win, text="←  →  switch photo   ·   Esc  close" if multi else "Esc  close",
+        ctk.CTkLabel(win, text=tr("pv.hint") if multi else tr("pv.hint1"),
                      font=self.f_small, text_color=MUTED).pack(pady=(0, 12))
 
         def show():
             ph = photos[pv.idx]
             state = self._state(ph, g)
-            win.title(f"{os.path.basename(ph.path)}  —  {APP_NAME}")
+            win.title(tr("pv.title", file=os.path.basename(ph.path), app=tr("app.name")))
             gi = next((i for i, x in enumerate(self.groups) if x is g), None)
             if g is not None:
-                lbl_pos.configure(text=f"Group {gi + 1 if gi is not None else ''}   ·   photo {pv.idx + 1} of "
-                                       f"{len(photos)}")
+                lbl_pos.configure(text=tr("pv.pos", g=gi + 1 if gi is not None else "", i=pv.idx + 1,
+                                          n=len(photos)))
             else:
-                lbl_pos.configure(text="Unique photo")
-            tag = {"best": ("★  BEST SHOT", GREEN), "remove": ("DUPLICATE · will be removed", RED),
-                   "keep": ("DUPLICATE · keeping", AMBER), "unique": ("UNIQUE · kept", MUTED)}[state]
-            lbl_state.configure(text=tag[0], fg_color=tag[1])
+                lbl_pos.configure(text=tr("pv.unique"))
+            tag = {"best": ("pv.tag.best", GREEN), "remove": ("pv.tag.remove", RED),
+                   "keep": ("pv.tag.keep", AMBER), "unique": ("pv.tag.unique", MUTED)}[state]
+            lbl_state.configure(text=tr(tag[0]), fg_color=tag[1])
             try:
                 im = pv.cache.get(ph.path)
                 if im is None:
@@ -1164,14 +1294,15 @@ class App(ctk.CTk):
                 pic.configure(image=pv.img, text="")
             except Exception as e:
                 pv.img = None
-                pic.configure(image=None, text=f"Cannot display this photo\n{e}", text_color=MUTED)
+                pic.configure(image=None, text=tr("pv.cannot", e=e), text_color=MUTED)
             m = ph.metrics
             info = (f"{os.path.basename(ph.path)}   ·   {ph.width}×{ph.height}   ·   {human_size(ph.file_size)}   ·   "
-                    f"sharpness {m.get('sharpness', 0):.1f}   ·   faces {int(m.get('face_count', 0))}")
+                    f"{tr('pv.sharp', s=format(m.get('sharpness', 0), '.1f'))}   ·   "
+                    f"{tr('pv.faces', n=int(m.get('face_count', 0)))}")
             if g is not None:
-                info = f"Score {ph.score:.0f}   ·   " + info
-                if state == "best" and ph.reasons:
-                    info += f"   ·   {ph.reasons}"
+                info = tr("tile.score", s=f"{ph.score:.0f}") + "   ·   " + info
+                if state == "best" and ph.reason_keys:
+                    info += f"   ·   {self._reasons_text(ph)}"
             lbl_info.configure(text=info)
             btn_back.configure(state="normal" if pv.idx > 0 else "disabled")
             btn_next.configure(state="normal" if pv.idx < len(photos) - 1 else "disabled")
@@ -1226,7 +1357,7 @@ class App(ctk.CTk):
         ctk.CTkButton(bar, text=ok_text, height=40, corner_radius=10, font=self.f_btn,
                       fg_color=RED if danger else ACCENT, hover_color=RED_HOVER if danger else ACCENT_HOVER,
                       command=lambda: done(True)).pack(side="right")
-        ctk.CTkButton(bar, text="Cancel", height=40, width=100, corner_radius=10, font=self.f_body,
+        ctk.CTkButton(bar, text=tr("confirm.cancel"), height=40, width=100, corner_radius=10, font=self.f_body,
                       fg_color="transparent", hover_color=TILE, text_color=TEXT, border_width=1,
                       border_color=BORDER, command=lambda: done(False)).pack(side="right", padx=10)
         win.bind("<Escape>", lambda e: done(False))
@@ -1248,19 +1379,15 @@ class App(ctk.CTk):
         if not marked or self.busy:
             return
         self._close_preview()
-        action = ACTIONS[self.opt_action.get()]
+        action = self._action_key()
         n, size = len(marked), human_size(sum(p.file_size for p in marked))
-        where = {"move": f"moved into the “{core.DUPLICATES_DIR_NAME}” folder inside your photo folder. "
-                         f"Nothing is deleted.",
-                 "recycle": "sent to the Recycle Bin. You can restore them from there.",
-                 "delete": "permanently deleted. This cannot be undone."}[action]
-        if not self._confirm(f"Remove {n} duplicates?",
-                             f"{n} photos ({size}) will be {where}\n\nAll best shots are kept.",
-                             f"Remove {n} photos", danger=(action == "delete")):
+        if not self._confirm(trn("confirm.title", n),
+                             trn(f"confirm.msg.{action}", n, size=size, folder=core.DUPLICATES_DIR_NAME),
+                             trn("confirm.ok", n), danger=(action == "delete")):
             return
         self.busy = True
         self._refresh()
-        self._set_status("Removing duplicates…", 0)
+        self._set_status("status.removing", 0)
         groups, folder = self.groups, self.folder
         cache_path = self.cache.db_path if self.cache else None
         try:  # record of what was removed
@@ -1298,15 +1425,17 @@ class App(ctk.CTk):
         gone_paths = {p.path for p in done}
         self._bases = OrderedDict((k, v) for k, v in self._bases.items() if k[0] not in gone_paths)
         self.busy = False
-        freed = human_size(sum(p.file_size for p in done))
-        verb = {"move": f"moved to “{core.DUPLICATES_DIR_NAME}”", "recycle": "sent to the Recycle Bin",
-                "delete": "deleted"}[action]
-        msg = f"✓  {len(done)} duplicates {verb} ({freed}). All best shots were kept."
-        self._set_status("Clean-up finished.", 1)
-        if errs:
-            self._show_banner(msg + f"\n{len(errs)} could not be removed:  " + ";  ".join(errs[:3]), "error")
-        else:
-            self._show_banner(msg, "ok")
+        n_done, freed = len(done), sum(p.file_size for p in done)
+
+        def removed_text():
+            msg = trn("banner.removed", n_done, size=human_size(freed),
+                      verb=tr("verb." + action, folder=core.DUPLICATES_DIR_NAME))
+            if errs:
+                msg += "\n" + tr("banner.errors", n=len(errs), list=";  ".join(errs[:3]))
+            return msg
+
+        self._set_status("status.cleanup_done", 1)
+        self._show_banner(removed_text, "error" if errs else "ok")
         self._refresh()
         self._rebuild(page=self._cur_page)
 
