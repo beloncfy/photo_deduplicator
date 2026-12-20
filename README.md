@@ -11,6 +11,11 @@ The app speaks **English** and **简体中文 (Simplified Chinese)**. Use the dr
 
 To add another language, copy the `"en"` block in `i18n.py`, translate the texts, and add the language to `LANGUAGES`.
 
+The **About** button at the bottom of the sidebar shows the version, the author and a link to this project.
+
+The **Changelog** button in About opens the version history, one version per page.
+To add a version, put a new entry at the top of `CHANGELOG` in `changelog.py` (the About window and this list read it), then tag the release.
+
 ## How to use
 1. **Choose a folder.** Turn on *Include subfolders* if you want subfolders scanned too.
 2. **How similar?** Pick a level, then click **Scan photos**.
@@ -42,16 +47,13 @@ The analysis of each photo is stored in a small local database (`%LOCALAPPDATA%\
 * **Changing the similarity level** regroups the same folder within about a second, using the saved analysis. Changing it also resets any manual choices you made.
 
 ## How the best shot is chosen
-Photos are compared **within each group**, and only meaningful differences count:
+Photos in a group are compared with each other in a strict order of priority:
 
-| Criterion | How it's measured |
-|---|---|
-| Sharpness / focus | Edge detail on a brightness-normalised image, for the whole photo and its sharpest areas, so a blurred background is not penalised |
-| Exposure | Balanced brightness; blown highlights and crushed shadows are penalised |
-| Contrast / clarity | Tonal range and low noise |
-| Faces (when most photos in the group have faces) | Sharp faces, eyes open, smiling, everyone visible, nobody cut off at the edge |
-| Composition | The subject is near rule-of-thirds or centre points and not cut off at the edge |
-| Completeness | Higher resolution and more detail; the original file is preferred over a "Copy" or "(1)" file |
+1. **Sharpness and clarity come first.** Only the sharpest photos stay in the running: overall sharpness plus the sharpness of the subject, so a blurred background is not penalised. A noticeably blurrier photo never wins, whatever else it has. Differences too small to see count as a tie.
+2. **People: complete faces, looking at the camera, eyes open, then smiling.** When the photos contain people, the winner among the sharpest photos is the one with the most complete faces: not covered by a mask, a hand or an object, and not cut off at the edge. Those faces should look at the camera with their eyes open, and a smile counts on top.
+3. **Everything else decides the rest**, as before: good exposure, contrast, low noise, composition, resolution and detail, faces sharp, and the original file rather than a "Copy".
+
+The score shown on each photo follows the same order, so the photo with the highest score is always the best shot.
 
 A photo is only removed if it is directly similar to the photo being kept. Unreadable files are skipped and left untouched.
 
@@ -59,6 +61,12 @@ A photo is only removed if it is directly similar to the photo being kept. Unrea
 **Option A: on a Windows PC.** Install Python 3.9 or newer from python.org and double-click **`build_exe.bat`**. The script finds Python automatically. The result is `dist\PhotoDeduplicator.exe`, a single file that needs no installation.
 
 **Option B: GitHub Actions (no Windows PC needed).** Open *Actions → Build Windows EXE → Run workflow*, then download `PhotoDeduplicator.exe` from the run's artifacts. Pushing a tag such as `v1.0.0` also triggers a build.
+
+## Publishing a new version
+1. Add the new version at the top of `CHANGELOG` in `changelog.py` (version, date, English and Chinese lines). The app's About window and Changelog read it.
+2. Run `./git_push.sh "Version 1.0.1"` (on Windows: from Git Bash). It pushes the code, sees that the version is not released yet and asks **Publish release v1.0.1 now?**. Answer yes, and GitHub builds `PhotoDeduplicator.exe` and publishes a Release with the notes from `changelog.py`. The script waits and prints the download link, usually about 2 minutes later.
+   * `./git_push.sh --status`: is the current version released?
+   * `./git_push.sh --yes`: publish without asking. `--no-release`: push code only.
 
 ## Command line (optional)
 ```

@@ -12,8 +12,11 @@ Pipeline
          face cut off at the border), composition (subject position vs. rule of thirds,
          subject cut off at the border).
   3. Group visually similar / duplicated / sequential (burst) shots.
-  4. In each group pick the Best Shot by a weighted score that is normalised
-     *within the group*, so only the differences between the alternatives matter.
+  4. In each group pick the Best Shot in a strict order of priority (see score_group):
+       1) sharpest / clearest photo,
+       2) if people are in the photos: complete, uncovered faces looking at the camera with
+          eyes open, then smiling,
+       3) everything else (exposure, contrast, noise, composition, resolution ...).
      Every photo marked for removal is directly similar to the photo that is kept
      (no "chain" grouping of unrelated pictures).
   5. Apply: move the others to a "_Duplicates" folder, send to Recycle Bin, or delete.
@@ -65,7 +68,7 @@ REPORT_NAME = "dedup_report.csv"
 ANALYSIS_SIZE = 1024  # long side (px) used for quality analysis
 THUMB_SIZE = 256  # long side (px) of the thumbnail stored in the cache
 # Bump when the analysis changes so stale cache entries are recomputed.
-ANALYSIS_VERSION = 3
+ANALYSIS_VERSION = 5
 
 # Similarity presets: (max pHash distance, max dHash distance, max colour diff,
 #                      burst extra hash tolerance, burst window seconds)
@@ -432,6 +435,32 @@ def _spectral_saliency(gray: np.ndarray) -> np.ndarray:
     return sal / total if total > 0 else np.full_like(sal, 1.0 / sal.size)
 
 
+def _face_visibility(face_rgb: np.ndarray) -> float:
+    """How uncovered the lower face (nose, mouth, chin) is: ~1 = skin like the forehead,
+    ~0 = covered by a mask, a hand or an object."""
+    fh, fw = face_rgb.shape[:2]
+    if fh < 24 or fw < 24:
+        return 1.0
+    top = (slice(int(.10 * fh), int(.24 * fh)), slice(int(.30 * fw), int(.70 * fw)))   # forehead
+    low = (slice(int(.62 * fh), int(.92 * fh)), slice(int(.28 * fw), int(.72 * fw)))   # mouth and chin
+    lab = cv2.cvtColor(face_rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    ref = np.median(lab[top].reshape(-1, 3), axis=0)
+    lw = lab[low].reshape(-1, 3)
+    # colour difference to the forehead skin (lightness counts less: shading varies)
+    d = np.sqrt(((lw[:, 1:] - ref[1:]) ** 2).sum(axis=1) + (0.35 * (lw[:, 0] - ref[0])) ** 2)
+    match = float((d < 14).mean())
+    # second opinion: a general skin-colour test, for when hair covers the forehead
+    ycc = cv2.cvtColor(face_rgb, cv2.COLOR_RGB2YCrCb)
+
+    def skin(region):
+        cr, cb = region[..., 1], region[..., 2]
+        return float(((cr >= 133) & (cr <= 180) & (cb >= 77) & (cb <= 135)).mean())
+
+    up_s, low_s = skin(ycc[top]), skin(ycc[low])
+    generic = min(1.0, low_s / max(up_s, 0.25)) if up_s > 0.3 else 0.0
+    return float(np.clip(max(match, generic) / 0.6, 0.0, 1.0))
+
+
 _THIRDS = [(1 / 3, 1 / 3), (2 / 3, 1 / 3), (1 / 3, 2 / 3), (2 / 3, 2 / 3), (0.5, 0.5)]
 
 
@@ -510,29 +539,55 @@ def analyse_image(path: str) -> PhotoInfo:
             det = face_c.detectMultiScale(geq, scaleFactor=1.1, minNeighbors=6, minSize=(min_side, min_side))
             faces = sorted([tuple(map(int, f)) for f in det], key=lambda f: -f[2] * f[3])[:8]
         m["face_count"] = float(len(faces))
-        eyes_scores, smile_scores, fsharp, cut = [], [], [], 0
+        eyes_scores, smile_scores, fsharp, visible_scores, cut = [], [], [], [], 0
+        attention, looking = 0.0, 0
         cxs, cys, ws = [], [], []
         for (fx, fy, fw, fh) in faces:
             roi = gray[fy:fy + fh, fx:fx + fw]
+            # complete face: not cut off by the photo's edge and not covered (mask, hand, object)
+            mx, my = w * 0.01, h * 0.01
+            is_cut = fx <= mx or fy <= my or fx + fw >= w - mx or fy + fh >= h - my
+            cut += 1 if is_cut else 0
+            visible = _face_visibility(rgb[fy:fy + fh, fx:fx + fw])
+            visible_scores.append(visible)
+            complete = visible * (0.6 if is_cut else 1.0)
+            eyes_val, facing = 0.0, 0.6
             if eye_c is not None:
                 upper = roi[: int(fh * 0.55), :]
                 eyes = eye_c.detectMultiScale(upper, scaleFactor=1.1, minNeighbors=5,
                                               minSize=(max(8, fw // 10), max(8, fw // 10)))
-                eyes_scores.append(min(len(eyes), 2) / 2.0)
-            if smile_c is not None:
+                # at most one eye per side of the face (two hits on the same eye count once)
+                left = [e for e in eyes if e[0] + e[2] / 2 < fw / 2]
+                right = [e for e in eyes if e[0] + e[2] / 2 >= fw / 2]
+                pick = [max(side, key=lambda e: e[2] * e[3]) for side in (left, right) if len(side)]
+                eyes_val = len(pick) / 2.0
+                if len(pick) == 2:
+                    # looking at the camera: the eyes sit symmetrically around the middle of the face
+                    mid = sum(e[0] + e[2] / 2 for e in pick) / 2
+                    offset = abs(mid - fw / 2) / (fw / 2)
+                    facing = float(np.clip(1.0 - offset / 0.4, 0.0, 1.0))
+            eyes_scores.append(eyes_val)
+            smiling = 0.0
+            if smile_c is not None and visible >= 0.5:   # a covered mouth cannot be judged
                 lower = roi[int(fh * 0.55):, :]
                 sm = smile_c.detectMultiScale(lower, scaleFactor=1.15, minNeighbors=18,
                                               minSize=(max(10, fw // 5), max(6, fh // 10)))
-                smile_scores.append(1.0 if len(sm) else 0.0)
+                smiling = 1.0 if len(sm) else 0.0
+            smile_scores.append(smiling)
+            # 1.0 = complete face, looking at the camera, both eyes open, smiling
+            face_q = complete * facing * eyes_val * (0.6 + 0.4 * smiling)
+            attention += face_q
+            looking += 1 if complete * facing * eyes_val >= 0.5 else 0
             fr = cv2.resize(roi, (128, 128), interpolation=cv2.INTER_AREA)
             fsharp.append(math.log1p(_lap_var(_contrast_normalised(fr))))
-            mx, my = w * 0.01, h * 0.01
-            if fx <= mx or fy <= my or fx + fw >= w - mx or fy + fh >= h - my:
-                cut += 1
             cxs.append((fx + fw / 2) / w)
             cys.append((fy + fh / 2) / h)
             ws.append(fw * fh)
         m["eyes_open"] = float(np.mean(eyes_scores)) if eyes_scores else 0.0
+        # people score: sum over faces of (complete x looking x eyes open x smile bonus), 0..1 each
+        m["attention"] = float(attention)
+        m["looking"] = float(looking)
+        m["face_visible"] = float(np.mean(visible_scores)) if visible_scores else 0.0
         m["smile"] = float(np.mean(smile_scores)) if smile_scores else 0.0
         m["face_sharpness"] = float(np.mean(fsharp)) if fsharp else 0.0
         m["face_not_cut"] = 1.0 - (cut / len(faces)) if faces else 0.0
@@ -627,9 +682,21 @@ def connected_components(adj: Dict[int, set]) -> List[List[int]]:
 #  Best-shot scoring
 # --------------------------------------------------------------------------- #
 
-WEIGHTS = {
-    "sharpness": 0.20,
-    "subject_sharpness": 0.16,
+# ---- Best-shot priority -----------------------------------------------------------------
+# 1. Sharpness / clarity. Only photos within TOL_CLARITY of the sharpest stay in the running;
+#    a noticeably blurrier photo can never win, whatever else it has.
+# 2. People: among those, the photos with the most complete, uncovered faces looking at the camera
+#    with their eyes open stay in the running, and a smile counts on top (within TOL_ATTENTION).
+#    Per face: complete (not covered / not cut off) x looking x eyes open x (0.6 + 0.4 x smiling).
+# 3. Everything else, weighted as before (REST_WEIGHTS), decides among the remaining photos.
+# The 0-100 score follows the same order: tier-1 survivors always score above everyone else,
+# tier-2 survivors above the rest of tier 1, so the photo with the highest score is the best shot.
+TOL_CLARITY = 0.35      # log-sharpness units: about a 0.6 px blur, not visible at normal size
+TOL_ATTENTION = 0.2     # smaller than a smile (0.4 per face), so a smile decides between equals
+CLARITY_SCALE = 0.8     # a clearly visible sharpness difference
+ATTENTION_SCALE = 1.0   # one whole person
+
+REST_WEIGHTS = {
     "exposure": 0.13,
     "contrast": 0.05,
     "noise": 0.04,
@@ -638,19 +705,14 @@ WEIGHTS = {
     "filesize": 0.02,
     "original_name": 0.02,
 }
-FACE_WEIGHTS = {
-    "eyes_open": 0.14,
-    "smile": 0.06,
+REST_FACE_WEIGHTS = {       # smile and covered faces are part of step 2
     "face_sharpness": 0.10,
     "face_count": 0.05,
     "face_not_cut": 0.04,
 }
 # Size of a clearly meaningful difference for each metric. Differences smaller than
-# this earn only a proportional share of the metric's weight, so a trivial sharpness
-# edge can never outweigh a badly over-exposed photo.
+# this earn only a proportional share of the metric's weight.
 SCALES = {
-    "sharpness": 0.8,          # log units  (~2.2x Laplacian variance)
-    "subject_sharpness": 0.8,
     "exposure": 0.3,
     "contrast": 0.2,
     "noise": 0.5,
@@ -658,8 +720,6 @@ SCALES = {
     "resolution": 1.4,         # log units  (~4x pixel count)
     "filesize": 0.7,
     "original_name": 1.0,
-    "eyes_open": 0.5,
-    "smile": 1.0,
     "face_sharpness": 0.8,
     "face_count": 1.0,
     "face_not_cut": 0.5,
@@ -667,6 +727,8 @@ SCALES = {
 LABELS = {
     "sharpness": "sharp",
     "subject_sharpness": "subject in focus",
+    "looking": "looking at the camera",
+    "eyes_open": "eyes open",
     "exposure": "good exposure",
     "contrast": "contrast",
     "noise": "low noise",
@@ -674,38 +736,78 @@ LABELS = {
     "resolution": "resolution",
     "filesize": "detail/quality",
     "original_name": "original file",
-    "eyes_open": "eyes open",
     "smile": "smiling",
     "face_sharpness": "faces sharp",
     "face_count": "all faces visible",
     "face_not_cut": "faces not cut off",
+    "face_visible": "face not covered",
 }
+# kept for older callers
+WEIGHTS = REST_WEIGHTS
+FACE_WEIGHTS = REST_FACE_WEIGHTS
+
+
+def clarity(p: PhotoInfo) -> float:
+    """Tier 1: overall sharpness and sharpness of the subject (both brightness-normalised)."""
+    m = p.metrics
+    return 0.5 * m.get("sharpness", 0.0) + 0.5 * m.get("subject_sharpness", 0.0)
+
+
+def has_people(members: List[PhotoInfo]) -> bool:
+    """Step 2 applies when most photos have faces, or any photo shows a clear face."""
+    with_faces = sum(1 for p in members if p.metrics.get("face_count", 0) > 0)
+    clear_face = any(p.metrics.get("attention", 0.0) >= 0.3 for p in members)
+    return clear_face or with_faces >= max(1, math.ceil(len(members) / 2))
 
 
 def score_group(members: List[PhotoInfo]) -> None:
-    """Compute group-relative scores (0..100) in place."""
-    with_faces = sum(1 for p in members if p.metrics.get("face_count", 0) > 0)
-    weights = dict(WEIGHTS)
-    if with_faces >= max(1, math.ceil(len(members) / 2)):
-        weights.update(FACE_WEIGHTS)
+    """Group-relative scores (0..100) that follow the strict priority above, plus reasons."""
+    people = has_people(members)
+    clar = [clarity(p) for p in members]
+    c_best = max(clar)
+    sharp_set = [i for i, c in enumerate(clar) if c_best - c <= TOL_CLARITY]
+    att = [p.metrics.get("attention", 0.0) if people else 0.0 for p in members]
+    a_ref = max(att[i] for i in sharp_set)
+
+    weights = dict(REST_WEIGHTS)
+    if people:
+        weights.update(REST_FACE_WEIGHTS)
     total_w = sum(weights.values())
-    contrib: Dict[str, List[float]] = {}
-    for key, wgt in weights.items():
+    norms: Dict[str, np.ndarray] = {}
+    for key in weights:
         vals = np.array([p.metrics.get(key, 0.0) for p in members], dtype=np.float64)
         lo, hi = vals.min(), vals.max()
-        rng = hi - lo
-        if rng <= 1e-9:
-            norm = np.full_like(vals, 0.5)
+        if hi - lo <= 1e-9:
+            norms[key] = np.full_like(vals, 0.5)
         else:
-            # best photo gets 1.0; others lose points in proportion to how meaningful
-            # their shortfall is (full loss only for a difference >= SCALES[key])
-            norm = 1.0 - np.clip((hi - vals) / max(rng, SCALES.get(key, rng)), 0.0, 1.0)
-        contrib[key] = list(norm * wgt / total_w)
-    for idx, p in enumerate(members):
-        p.score = 100.0 * sum(contrib[k][idx] for k in weights)
-        top = sorted(weights, key=lambda k: contrib[k][idx] - weights[k] / total_w * 0.5, reverse=True)
-        p.reason_keys = [k for k in top[:3] if contrib[k][idx] > weights[k] / total_w * 0.5]
-        p.reasons = ", ".join(LABELS[k] for k in p.reason_keys)
+            norms[key] = 1.0 - np.clip((hi - vals) / max(hi - lo, SCALES.get(key, hi - lo)), 0.0, 1.0)
+    rest = [sum(weights[k] * norms[k][i] for k in weights) / total_w for i in range(len(members))]
+    rest_best = max(rest)
+
+    for i, p in enumerate(members):
+        c_gap = c_best - clar[i]
+        p1 = 0.0 if c_gap <= TOL_CLARITY else 41.0 + 19.0 * min(1.0, (c_gap - TOL_CLARITY) / CLARITY_SCALE)
+        a_gap = max(0.0, a_ref - att[i])
+        p2 = 0.0 if (not people or a_gap <= TOL_ATTENTION) else \
+            16.0 + 9.0 * min(1.0, (a_gap - TOL_ATTENTION) / ATTENTION_SCALE)
+        p3 = 15.0 * (rest_best - rest[i]) / rest_best if rest_best > 0 else 0.0
+        p.score = 100.0 - p1 - p2 - p3
+
+        keys = []
+        if p1 == 0.0:
+            keys.append("sharpness")
+        if people and p2 == 0.0 and att[i] > 0:
+            vis = p.metrics.get("face_visible", 0.0)
+            if any(vis - q.metrics.get("face_visible", vis) >= 0.3 for q in members):
+                keys.append("face_visible")
+            keys.append("looking" if p.metrics.get("looking", 0) >= 1 else "eyes_open")
+            if p.metrics.get("smile", 0.0) > 0:
+                keys.append("smile")
+        strong = sorted((k for k in weights if norms[k][i] >= 0.75 and weights[k] >= 0.05),
+                        key=lambda k: weights[k] * norms[k][i], reverse=True)
+        keys += strong[:max(0, 3 - len(keys))]
+        p.reason_keys = keys
+        p.reasons = ", ".join(LABELS[k] for k in keys)
 
 
 def _sort_key(p: PhotoInfo):

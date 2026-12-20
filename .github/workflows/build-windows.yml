@@ -39,15 +39,35 @@ jobs:
         with:
           name: PhotoDeduplicator-windows
           path: dist/PhotoDeduplicator.exe
-      - name: Publish GitHub Release (only when a version tag such as v1.0.0 is pushed)
+      - name: Write the release notes from changelog.py
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          python - <<'EOF'
+          import os, changelog
+          ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          e = next((x for x in changelog.CHANGELOG if x["version"] == ver), None)
+          if e is None:
+              raise SystemExit(f"Version {ver} is not in changelog.py - add it there first.")
+          title = changelog.pick(e.get("title", {}), "en")
+          lines = [f"## Photo Deduplicator {ver}" + (f" - {title}" if title else ""),
+                   f"Released {changelog.format_date(e['date'], 'en')} by [beloncfy](https://github.com/beloncfy).", "",
+                   "### What's new"] + [f"- {c}" for c in e["changes"]["en"]]
+          zh = e["changes"].get("zh")
+          if zh:
+              lines += ["", "### 更新内容"] + [f"- {c}" for c in zh]
+          lines += ["", "### Download",
+                    "**Download `PhotoDeduplicator.exe` below** and double-click it. No installation needed (Windows 10 / 11, 64-bit).", "",
+                    "> Windows SmartScreen may warn about an unrecognised app because the program is not code-signed. "
+                    "Click **More info**, then **Run anyway**."]
+          open("release_notes.md", "w", encoding="utf-8").write("\n".join(lines) + "\n")
+          print(open("release_notes.md", encoding="utf-8").read())
+          EOF
+      - name: Publish GitHub Release (only when a version tag such as v1.0.1 is pushed)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: Photo Deduplicator ${{ github.ref_name }}
           files: dist/PhotoDeduplicator.exe
+          body_path: release_notes.md
           generate_release_notes: true
-          body: |
-            **Photo Deduplicator** by [beloncfy](https://github.com/beloncfy) - keeps the best shot of similar photos and removes the duplicates. English and 简体中文.
-
-            **Download `PhotoDeduplicator.exe` below** and double-click it. No installation needed (Windows 10 / 11, 64-bit).
-
-            > Windows SmartScreen may warn about an unrecognised app because the program is not code-signed. Click **More info**, then **Run anyway**.

@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import threading
+import webbrowser
 from tkinter import filedialog
 from collections import OrderedDict
 from types import SimpleNamespace
@@ -27,12 +28,17 @@ from typing import Dict, List, Optional, Tuple
 import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+import changelog
 import dedup_core as core
 import i18n
 from i18n import tr, trn
 
 APP_AUTHOR = "beloncfy"
-APP_URL = "https://github.com/beloncfy"
+APP_URL = "https://github.com/beloncfy"                              # author's GitHub profile
+APP_REPO_URL = "https://github.com/beloncfy/photo_deduplicator"      # this project
+APP_VERSION = changelog.LATEST["version"]          # edit changelog.py, not this line
+APP_YEAR = 2026
+APP_LIBS = "OpenCV, Pillow, pillow-heif, CustomTkinter, Send2Trash"
 
 # ---- design tokens: (light, dark) ---------------------------------------------------------
 BG = ("#f4f5f7", "#0e1014")
@@ -242,7 +248,7 @@ class App(ctk.CTk):
             f.configure(family=fam)
 
     def _set_title(self):
-        self.title(tr("app.title", name=tr("app.name"), author=APP_AUTHOR))
+        self.title(tr("app.name"))
 
     def _change_language(self, label: str):
         """Switch the interface language: the sidebar is rebuilt, everything else is refreshed in place."""
@@ -256,6 +262,7 @@ class App(ctk.CTk):
         i18n.set_language(code)
         i18n.save_language(code)
         self._close_preview()
+        self._close_about()
         reset_badge_font()
         self._bases.clear()
         self._apply_font_family()
@@ -336,10 +343,9 @@ class App(ctk.CTk):
         if ctk.get_appearance_mode() == "Dark":
             self.sw_dark.select()
         self.sw_dark.pack(side="left")
-        credit = ctk.CTkLabel(foot, text=tr("credit", author=APP_AUTHOR), font=self.f_small,
-                              text_color=MUTED, cursor="hand2")
-        credit.pack(side="right")
-        credit.bind("<Button-1>", lambda e: self._open_path(APP_URL))
+        ctk.CTkButton(foot, text=tr("about.button"), width=64, height=26, corner_radius=8, font=self.f_small,
+                      fg_color="transparent", hover_color=TILE, text_color=MUTED, border_width=1,
+                      border_color=BORDER, command=self._open_about).pack(side="right")
         self.btn_remove = ctk.CTkButton(bottom, text=tr("btn.remove"), height=50, corner_radius=12,
                                         font=self.f_btn, fg_color=RED, hover_color=RED_HOVER,
                                         command=self._remove_clicked)
@@ -1438,6 +1444,176 @@ class App(ctk.CTk):
         self._show_banner(removed_text, "error" if errs else "ok")
         self._refresh()
         self._rebuild(page=self._cur_page)
+
+    # ================================================================= about
+    def _open_about(self):
+        """About window: name, version, author, project link."""
+        old = getattr(self, "_about", None)
+        try:
+            if old is not None and old.winfo_exists():
+                old.lift()
+                return
+        except Exception:
+            pass
+        w, h = 460, 560
+        win = self._about = ctk.CTkToplevel(self, fg_color=CARD)
+        win.title(tr("about.title", name=tr("app.name")))
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 3)
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.resizable(False, False)
+        win.transient(self)
+
+        ctk.CTkLabel(win, text="◆", font=ctk.CTkFont(size=54), text_color=ACCENT).pack(pady=(30, 0))
+        ctk.CTkLabel(win, text=tr("app.name"), font=self.f_h1, text_color=TEXT).pack(pady=(4, 0))
+        ctk.CTkLabel(win, text=tr("about.version", v=APP_VERSION), font=self.f_body,
+                     text_color=TEXT).pack(pady=(4, 0))
+        ctk.CTkLabel(win, text=tr("about.released", date=changelog.format_date(changelog.LATEST["date"],
+                                                                                 i18n.get_language())),
+                     font=self.f_small, text_color=MUTED).pack(pady=(1, 0))
+        ctk.CTkButton(win, text=tr("about.changelog"), width=92, height=26, corner_radius=8, font=self.f_small,
+                      fg_color="transparent", hover_color=TILE, text_color=ACCENT, border_width=1,
+                      border_color=BORDER, command=self._open_changelog).pack(pady=(10, 0))
+        ctk.CTkLabel(win, text=tr("app.tagline"), font=self.f_body, text_color=TEXT).pack(pady=(16, 0))
+        ctk.CTkFrame(win, height=1, fg_color=BORDER).pack(fill="x", padx=40, pady=18)
+
+        ctk.CTkLabel(win, text=tr("about.desc"), font=self.f_body, text_color=MUTED, justify="center",
+                     wraplength=w - 90).pack(padx=40)
+        who = ctk.CTkLabel(win, text=tr("about.created", author=APP_AUTHOR), font=self.f_h2, text_color=ACCENT,
+                           cursor="hand2")
+        who.pack(pady=(20, 0))
+        who.bind("<Button-1>", lambda e: webbrowser.open(APP_URL))
+        ctk.CTkLabel(win, text=tr("about.built", libs=APP_LIBS), font=self.f_small, text_color=MUTED,
+                     justify="center", wraplength=w - 90).pack(pady=(14, 0))
+        ctk.CTkLabel(win, text=tr("about.copyright", year=APP_YEAR, author=APP_AUTHOR), font=self.f_small,
+                     text_color=MUTED).pack(pady=(6, 0))
+
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(side="bottom", pady=(0, 24))
+        ctk.CTkButton(bar, text=tr("about.github"), height=38, corner_radius=10, font=self.f_btn,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      command=lambda: webbrowser.open(APP_REPO_URL)).pack(side="left", padx=6)
+        ctk.CTkButton(bar, text=tr("about.close"), height=38, width=96, corner_radius=10, font=self.f_body,
+                      fg_color="transparent", hover_color=TILE, text_color=TEXT, border_width=1,
+                      border_color=BORDER, command=win.destroy).pack(side="left", padx=6)
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.after(150, lambda: (win.lift(), win.focus_force()))
+
+    def _close_about(self):
+        for name in ("_changelog", "_about"):
+            win = getattr(self, name, None)
+            setattr(self, name, None)
+            try:
+                if win is not None and win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+    # ============================================================= changelog
+    def _open_changelog(self):
+        """Changelog window: every version's changes, one page per PER_PAGE versions."""
+        old = getattr(self, "_changelog", None)
+        try:
+            if old is not None and old.winfo_exists():
+                old.lift()
+                return
+        except Exception:
+            pass
+        lang = i18n.get_language()
+        entries = changelog.CHANGELOG
+        per = max(1, changelog.PER_PAGE)
+        n_pages = max(1, -(-len(entries) // per))
+        w, h = 700, 660
+        win = self._changelog = ctk.CTkToplevel(self, fg_color=BG)
+        win.title(f"{tr('cl.title')}  —  {tr('app.name')}")
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2) + 24
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 4) + 24
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.resizable(False, False)
+        win.transient(self)
+        st = SimpleNamespace(page=0, h=0)
+
+        ctk.CTkLabel(win, text=tr("cl.title"), font=self.f_h1, text_color=TEXT, anchor="w").pack(
+            fill="x", padx=30, pady=(20, 0))
+        ctk.CTkLabel(win, text=tr("cl.subtitle"), font=self.f_body, text_color=MUTED, anchor="w").pack(
+            fill="x", padx=30, pady=(2, 10))
+
+        body = ctk.CTkFrame(win, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=30)
+        pager = ctk.CTkFrame(win, fg_color="transparent")
+        pager.pack(pady=(12, 0))
+        ctk.CTkButton(win, text=tr("about.close"), height=36, width=96, corner_radius=10, font=self.f_body,
+                      fg_color=CARD, hover_color=TILE, text_color=TEXT, border_width=1, border_color=BORDER,
+                      command=win.destroy).pack(pady=(8, 6))
+        ctk.CTkLabel(win, text=tr("cl.hint"), font=self.f_small, text_color=MUTED).pack(pady=(0, 12))
+
+        def render():
+            for ch in body.winfo_children():
+                ch.destroy()
+            first = st.page * per
+            for idx in range(first, min(first + per, len(entries))):
+                e = entries[idx]
+                card = ctk.CTkFrame(body, fg_color=CARD, corner_radius=16, border_width=1, border_color=BORDER)
+                card.pack(fill="x", pady=(0, 12))
+                head = ctk.CTkFrame(card, fg_color="transparent")
+                head.pack(fill="x", padx=22, pady=(14, 0))
+                ctk.CTkLabel(head, text=tr("cl.version", v=e["version"]), font=self.f_h1,
+                             text_color=TEXT).pack(side="left")
+                if idx == 0:
+                    ctk.CTkLabel(head, text=tr("cl.latest"), font=self.f_step, text_color="white",
+                                 fg_color=GREEN, corner_radius=10, width=58, height=22).pack(side="left", padx=12)
+                ctk.CTkLabel(card, text=tr("about.released", date=changelog.format_date(e["date"], lang)),
+                             font=self.f_small, text_color=MUTED, anchor="w").pack(fill="x", padx=22, pady=(2, 0))
+                title = changelog.pick(e.get("title", {}), lang)
+                if title:
+                    ctk.CTkLabel(card, text=title, font=self.f_h2, text_color=ACCENT, anchor="w").pack(
+                        fill="x", padx=22, pady=(8, 2))
+                items = changelog.pick(e.get("changes", {}), lang)
+                lines = ctk.CTkFrame(card, fg_color="transparent")
+                lines.pack(fill="x", padx=22, pady=(4, 14))
+                for text in items:
+                    row = ctk.CTkFrame(lines, fg_color="transparent")
+                    row.pack(fill="x", pady=3)
+                    ctk.CTkLabel(row, text="•", font=self.f_body, text_color=ACCENT, width=16, height=0,
+                                 anchor="n").pack(side="left", anchor="n")
+                    ctk.CTkLabel(row, text=text, font=self.f_body, text_color=TEXT, anchor="w", height=0,
+                                 justify="left", wraplength=w - 130).pack(side="left", fill="x", expand=True)
+            for ch in pager.winfo_children():
+                ch.destroy()
+
+            def chip(label, cmd, active=False, enabled=True, width=38):
+                ctk.CTkButton(pager, text=label, width=width, height=32, corner_radius=10, font=self.f_body,
+                              fg_color=ACCENT if active else "transparent",
+                              hover_color=ACCENT_HOVER if active else TILE,
+                              text_color="white" if active else TEXT, text_color_disabled=BORDER,
+                              border_width=1, border_color=ACCENT if active else BORDER, command=cmd,
+                              state="normal" if enabled else "disabled").pack(side="left", padx=2)
+
+            chip("‹", lambda: go(st.page - 1), enabled=st.page > 0, width=36)
+            for k in self._pager_items(n_pages, st.page):
+                if k is None:
+                    ctk.CTkLabel(pager, text="…", text_color=MUTED, width=22).pack(side="left")
+                else:
+                    chip(str(k + 1), (lambda kk=k: go(kk)), active=(k == st.page))
+            chip("›", lambda: go(st.page + 1), enabled=st.page < n_pages - 1, width=36)
+            fit()
+
+        def fit():
+            win.update_idletasks()
+            limit = max(480, self.winfo_screenheight() - 90)
+            st.h = min(limit, max(st.h, win.winfo_reqheight()))
+            win.geometry(f"{w}x{st.h}")
+
+        def go(page):
+            if 0 <= page < n_pages and page != st.page:
+                st.page = page
+                render()
+
+        render()
+        win.bind("<Left>", lambda e: go(st.page - 1))
+        win.bind("<Right>", lambda e: go(st.page + 1))
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.after(150, lambda: (win.lift(), win.focus_force()))
 
     # ================================================================ misc
     @staticmethod
