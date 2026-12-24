@@ -1,5 +1,5 @@
 numpy>=1.24
-opencv-python-headless>=4.8,<5   # 4.x ships the Haar face/eye/smile models
+opencv-python-headless>=4.14,<5  # runs the face models in models/
 Pillow>=10.0
 pillow-heif>=0.16
 Send2Trash>=1.8

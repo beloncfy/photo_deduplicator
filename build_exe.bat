@@ -43,7 +43,7 @@ echo Building PhotoDeduplicator.exe (this takes a few minutes)...
 "%VPY%" -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --name PhotoDeduplicator ^
   --collect-all customtkinter ^
-  --collect-data cv2 ^
+  --add-data "models;models" ^
   --collect-all pillow_heif ^
   --hidden-import send2trash ^
   photo_dedup_gui.py || goto :err

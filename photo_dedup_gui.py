@@ -28,10 +28,15 @@ from typing import Dict, List, Optional, Tuple
 import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+import gpu
+gpu.prepare()   # chooses the graphics card; must run before OpenCV is loaded by dedup_core
+
 import changelog
 import dedup_core as core
 import i18n
 from i18n import tr, trn
+from widgets import Dropdown, Option
+from windows import ScrollBody, fit, fit_to_content
 
 APP_AUTHOR = "beloncfy"
 APP_URL = "https://github.com/beloncfy"                              # author's GitHub profile
@@ -53,8 +58,8 @@ ACCENT_HOVER = ("#4338ca", "#4f46e5")
 GREEN = ("#16a34a", "#22c55e")
 RED = ("#dc2626", "#ef4444")
 RED_HOVER = ("#b91c1c", "#dc2626")
-AMBER = ("#d97706", "#f59e0b")
-BADGE_RGB = {"best": (22, 163, 74), "remove": (220, 38, 38), "keep": (217, 119, 6)}
+SELECTED = ("#eef2ff", "#262b45")   # highlighted row in a drop-down
+BADGE_RGB = {"best": (22, 163, 74), "remove": (220, 38, 38)}
 
 THUMB_W, THUMB_H = 224, 168  # default; tiles grow/shrink so each row fills the window
 THUMB_MIN, THUMB_MAX = 190, 320
@@ -162,8 +167,7 @@ class App(ctk.CTk):
         i18n.set_language(i18n.initial_language())
         super().__init__(fg_color=BG)
         self._set_title()
-        self.geometry("1360x860")
-        self.minsize(1000, 660)
+        fit(self, 1360, 860, min_size=(1000, 560))
 
         self._default_family = ctk.CTkFont().cget("family")
         self._make_fonts()
@@ -218,6 +222,10 @@ class App(ctk.CTk):
 
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
+        self.bind_all("<Button-1>", Dropdown.handle_click, add="+")
+        self.bind_all("<Escape>", Dropdown.handle_escape, add="+")
+        self._win_size = None
+        self.bind("<Configure>", self._on_window_configure, add="+")
         self._build_sidebar()
         self._build_main()
         self._refresh()
@@ -250,13 +258,12 @@ class App(ctk.CTk):
     def _set_title(self):
         self.title(tr("app.name"))
 
-    def _change_language(self, label: str):
+    def _change_language(self, code: str):
         """Switch the interface language: the sidebar is rebuilt, everything else is refreshed in place."""
-        code = next((c for c, name in i18n.LANGUAGES.items() if name == label), None)
-        if code is None or code == i18n.get_language():
+        if code not in i18n.LANGUAGES or code == i18n.get_language():
             return
         if self.busy:  # do not change texts under a running scan / removal
-            self.opt_lang.set(i18n.LANGUAGES[i18n.get_language()])
+            self.opt_lang.set(i18n.get_language())
             return
         level, action, sub = self._level_key(), self._action_key(), bool(self.sw_sub.get())
         i18n.set_language(code)
@@ -289,49 +296,6 @@ class App(ctk.CTk):
         sb.pack_propagate(False)
         px = 26
 
-        logo = ctk.CTkFrame(sb, fg_color="transparent")
-        logo.pack(fill="x", padx=px, pady=(22, 0))
-        ctk.CTkLabel(logo, text="◆", font=self.f_logo, text_color=ACCENT).pack(side="left")
-        ctk.CTkLabel(logo, text=f"  {tr('app.name')}", font=self.f_logo, text_color=TEXT).pack(side="left")
-        ctk.CTkLabel(sb, text=tr("app.tagline"), font=self.f_body, text_color=MUTED, anchor="w").pack(
-            fill="x", padx=px, pady=(0, 18))
-
-        # --- step 1: folder
-        self._step(sb, "1", tr("step1"), px)
-        self.btn_folder = ctk.CTkButton(sb, text=tr("btn.folder"), height=40, corner_radius=10,
-                                        font=self.f_btn, fg_color=TILE, hover_color=BORDER,
-                                        text_color=TEXT, border_width=1, border_color=BORDER,
-                                        command=self._choose_folder)
-        self.btn_folder.pack(fill="x", padx=px, pady=(8, 6))
-        self.lbl_folder = ctk.CTkLabel(sb, text=self.folder or tr("folder.none"), font=self.f_small,
-                                       text_color=TEXT if self.folder else MUTED,
-                                       anchor="w", justify="left", wraplength=260)
-        self.lbl_folder.pack(fill="x", padx=px)
-        self.sw_sub = ctk.CTkSwitch(sb, text=tr("sw.sub"), font=self.f_body, progress_color=ACCENT)
-        if sub:
-            self.sw_sub.select()
-        self.sw_sub.pack(anchor="w", padx=px, pady=(8, 16))
-
-        # --- step 2: similarity + scan
-        self._step(sb, "2", tr("step2"), px)
-        self._level_labels = {tr(f"level.{k}"): k for k in LEVEL_KEYS}
-        self.seg_level = ctk.CTkSegmentedButton(sb, values=list(self._level_labels), height=34, font=self.f_body,
-                                                selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
-                                                command=self._on_level_change)
-        self.seg_level.set(tr(f"level.{level}"))
-        self.seg_level.pack(fill="x", padx=px, pady=(8, 4))
-        self.lbl_hint = ctk.CTkLabel(sb, text=tr(f"level.hint.{level}"), font=self.f_small, text_color=MUTED,
-                                     anchor="w", justify="left", wraplength=260)
-        self.lbl_hint.pack(fill="x", padx=px, pady=(0, 12))
-
-        self.btn_scan = ctk.CTkButton(sb, text=tr("btn.scan"), height=46, corner_radius=12, font=self.f_btn,
-                                      fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self._scan_clicked)
-        self.btn_scan.pack(fill="x", padx=px)
-        self.pb = ctk.CTkProgressBar(sb, height=6, corner_radius=3, progress_color=ACCENT)
-        self.pb.set(0)
-        self.lbl_status = ctk.CTkLabel(sb, text="", font=self.f_small, text_color=MUTED, anchor="w",
-                                       justify="left", wraplength=260)
-
         # --- bottom: step 3 + theme
         bottom = ctk.CTkFrame(sb, fg_color="transparent")
         bottom.pack(side="bottom", fill="x", padx=px, pady=(0, 16))
@@ -346,16 +310,20 @@ class App(ctk.CTk):
         ctk.CTkButton(foot, text=tr("about.button"), width=64, height=26, corner_radius=8, font=self.f_small,
                       fg_color="transparent", hover_color=TILE, text_color=MUTED, border_width=1,
                       border_color=BORDER, command=self._open_about).pack(side="right")
+        self.btn_settings = ctk.CTkButton(foot, text=tr("set.button"), width=70, height=26, corner_radius=8,
+                                          font=self.f_small, fg_color="transparent", hover_color=TILE,
+                                          text_color=MUTED, border_width=1, border_color=BORDER,
+                                          command=self._open_settings)
+        self.btn_settings.pack(side="right", padx=(0, 6))
         self.btn_remove = ctk.CTkButton(bottom, text=tr("btn.remove"), height=50, corner_radius=12,
                                         font=self.f_btn, fg_color=RED, hover_color=RED_HOVER,
                                         command=self._remove_clicked)
         self.btn_remove.pack(side="bottom", fill="x")
-        self._action_labels = {tr(f"action.{k}", folder=core.DUPLICATES_DIR_NAME): k for k in ACTION_KEYS}
-        self.opt_action = ctk.CTkOptionMenu(bottom, values=list(self._action_labels), height=36, corner_radius=10,
-                                            font=self.f_body, fg_color=TILE, button_color=BORDER,
-                                            button_hover_color=MUTED, text_color=TEXT,
-                                            dropdown_font=self.f_body)
-        self.opt_action.set(tr(f"action.{action}", folder=core.DUPLICATES_DIR_NAME))
+        looks = {"move": ("folder", ACCENT), "recycle": ("restore", GREEN), "delete": ("trash", RED)}
+        options = [Option(k, tr(f"action.{k}", folder=core.DUPLICATES_DIR_NAME), tr(f"action.desc.{k}"), *looks[k])
+                   for k in ACTION_KEYS]
+        self.opt_action = Dropdown(bottom, options, action, font=self.f_body, small_font=self.f_small,
+                                   colors=self._dropdown_colors(), height=42)
         self.opt_action.pack(side="bottom", fill="x", pady=(6, 10))
         ctk.CTkLabel(bottom, text=tr("action.label"), font=self.f_small, text_color=MUTED,
                      anchor="w").pack(side="bottom", fill="x")
@@ -363,11 +331,68 @@ class App(ctk.CTk):
         step3.pack(side="bottom", fill="x", pady=(0, 6))
         self._step(step3, "3", tr("step3"), 0)
 
+        # --- top: steps 1 and 2; scrolls when the window is too short for everything
+        top = self._side_top = ScrollBody(sb)
+        top.pack(side="top", fill="both", expand=True)
+        logo = ctk.CTkFrame(top, fg_color="transparent")
+        logo.pack(fill="x", padx=px, pady=(22, 0))
+        ctk.CTkLabel(logo, text="◆", font=self.f_logo, text_color=ACCENT).pack(side="left")
+        ctk.CTkLabel(logo, text=f"  {tr('app.name')}", font=self.f_logo, text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(top, text=tr("app.tagline"), font=self.f_body, text_color=MUTED, anchor="w").pack(
+            fill="x", padx=px, pady=(0, 18))
+
+        # --- step 1: folder
+        self._step(top, "1", tr("step1"), px)
+        self.btn_folder = ctk.CTkButton(top, text=tr("btn.folder"), height=40, corner_radius=10,
+                                        font=self.f_btn, fg_color=TILE, hover_color=BORDER,
+                                        text_color=TEXT, border_width=1, border_color=BORDER,
+                                        command=self._choose_folder)
+        self.btn_folder.pack(fill="x", padx=px, pady=(8, 6))
+        self.lbl_folder = ctk.CTkLabel(top, text=self.folder or tr("folder.none"), font=self.f_small,
+                                       text_color=TEXT if self.folder else MUTED,
+                                       anchor="w", justify="left", wraplength=260)
+        self.lbl_folder.pack(fill="x", padx=px)
+        self.sw_sub = ctk.CTkSwitch(top, text=tr("sw.sub"), font=self.f_body, progress_color=ACCENT)
+        if sub:
+            self.sw_sub.select()
+        self.sw_sub.pack(anchor="w", padx=px, pady=(8, 16))
+
+        # --- step 2: similarity + scan
+        self._step(top, "2", tr("step2"), px)
+        self._level_labels = {tr(f"level.{k}"): k for k in LEVEL_KEYS}
+        self.seg_level = ctk.CTkSegmentedButton(top, values=list(self._level_labels), height=34, font=self.f_body,
+                                                selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+                                                command=self._on_level_change)
+        self.seg_level.set(tr(f"level.{level}"))
+        self.seg_level.pack(fill="x", padx=px, pady=(8, 4))
+        self.lbl_hint = ctk.CTkLabel(top, text=tr(f"level.hint.{level}"), font=self.f_small, text_color=MUTED,
+                                     anchor="w", justify="left", wraplength=260)
+        self.lbl_hint.pack(fill="x", padx=px, pady=(0, 12))
+
+        self.btn_scan = ctk.CTkButton(top, text=tr("btn.scan"), height=46, corner_radius=12, font=self.f_btn,
+                                      fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self._scan_clicked)
+        self.btn_scan.pack(fill="x", padx=px)
+        self.pb = ctk.CTkProgressBar(top, height=6, corner_radius=3, progress_color=ACCENT)
+        self.pb.set(0)
+        self.lbl_status = ctk.CTkLabel(top, text="", font=self.f_small, text_color=MUTED, anchor="w",
+                                       justify="left", wraplength=260)
+
     def _level_key(self) -> str:
         return self._level_labels.get(self.seg_level.get(), "strict")
 
     def _action_key(self) -> str:
-        return self._action_labels.get(self.opt_action.get(), "move")
+        return self.opt_action.get()
+
+    @staticmethod
+    def _dropdown_colors() -> dict:
+        return {"card": CARD, "tile": TILE, "border": BORDER, "text": TEXT, "muted": MUTED, "accent": ACCENT,
+                "selected": SELECTED}
+
+    def _on_window_configure(self, e):
+        """An open drop-down would be left floating if the window is resized."""
+        if e.widget is self and (e.width, e.height) != self._win_size:
+            self._win_size = (e.width, e.height)
+            Dropdown.close_all()
 
     def _step(self, parent, num, title, px):
         row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -387,11 +412,9 @@ class App(ctk.CTk):
         head.grid(row=0, column=0, sticky="ew")
         self.lbl_title = ctk.CTkLabel(head, text=tr("header.review"), font=self.f_h1, text_color=TEXT)
         self.lbl_title.pack(side="left")
-        self.opt_lang = ctk.CTkOptionMenu(head, values=list(i18n.LANGUAGES.values()), width=130, height=32,
-                                          corner_radius=10, font=self.f_body, fg_color=CARD,
-                                          button_color=BORDER, button_hover_color=MUTED, text_color=TEXT,
-                                          dropdown_font=self.f_body, command=self._change_language)
-        self.opt_lang.set(i18n.LANGUAGES[i18n.get_language()])
+        self.opt_lang = Dropdown(head, [Option(c, n, icon="globe", color=MUTED) for c, n in i18n.LANGUAGES.items()],
+                                 i18n.get_language(), command=self._change_language, font=self.f_body,
+                                 small_font=self.f_small, colors=self._dropdown_colors(), width=156, height=36)
         self.opt_lang.pack(side="right")
 
         stats = ctk.CTkFrame(main, fg_color="transparent")
@@ -491,7 +514,7 @@ class App(ctk.CTk):
 
     # ================================================================== state
     def _marked(self) -> List[core.PhotoInfo]:
-        return [p for g in self.groups for p in g.others if p.remove]
+        return [p for g in self.groups for p in g.members if p.remove]
 
     def _refresh(self):
         """Update stats, title and button states."""
@@ -518,7 +541,9 @@ class App(ctk.CTk):
         self.btn_folder.configure(state=st)
         self.seg_level.configure(state=st)
         self.sw_sub.configure(state=st)
-        self.opt_lang.configure(state=st)
+        self.opt_lang.set_enabled(not self.busy)
+        self.opt_action.set_enabled(not self.busy)
+        self.btn_settings.configure(state=st)
         self.btn_scan.configure(text=tr("btn.cancel") if self.busy else tr("btn.scan"),
                                 fg_color=MUTED if self.busy else ACCENT)
 
@@ -528,9 +553,11 @@ class App(ctk.CTk):
         if progress is not None:
             self._status_progress = progress
         self.lbl_status.configure(text=self._text(spec, kw))
-        if not self.lbl_status.winfo_ismapped():
+        if not self.lbl_status.winfo_manager():
             self.pb.pack(fill="x", padx=26, pady=(10, 4))
             self.lbl_status.pack(fill="x", padx=26)
+            # short window: bring the progress into view
+            self.after_idle(lambda: self._side_top.winfo_exists() and self._side_top.bottom())
         if progress is not None:
             self.pb.set(progress)
 
@@ -543,6 +570,8 @@ class App(ctk.CTk):
         m = _RE_CACHED.match(msg)
         if m:
             return tr("prog.cached", cached=m.group(1), todo=m.group(2))
+        if msg == "Checking the graphics card...":
+            return tr("prog.gpu")
         if msg == "Grouping similar photos...":
             return tr("prog.grouping")
         return msg  # a file name
@@ -1059,9 +1088,11 @@ class App(ctk.CTk):
 
     def _card(self, title, subtitle):
         card = ctk.CTkFrame(self.gallery, fg_color=CARD, corner_radius=16, border_width=1, border_color=BORDER)
+        self._cur_head = None
         self._cur_card = card   # shown by the caller (_show_card) once it is complete
         head = ctk.CTkFrame(card, fg_color="transparent")
         head.pack(fill="x", padx=18, pady=(14, 8))
+        self._cur_head = head
         ctk.CTkLabel(head, text=title, font=self.f_h2, text_color=TEXT).pack(side="left")
         sub = ctk.CTkLabel(head, text=subtitle, font=self.f_small, text_color=MUTED)
         sub.pack(side="left", padx=12)
@@ -1071,20 +1102,21 @@ class App(ctk.CTk):
 
     @staticmethod
     def _group_subtitle(g: core.Group) -> str:
-        n_rm = sum(1 for p in g.others if p.remove)
-        s = tr("group.sub", total=len(g.members))
+        n_rm = sum(1 for p in g.members if p.remove)
+        s = tr("group.sub", total=len(g.members)) + tr("group.sub.keep", n=len(g.members) - n_rm)
         if n_rm:
             s += tr("group.sub.rm", n=n_rm)
-        if n_rm < len(g.others):
-            s += tr("group.sub.keep", n=len(g.others) - n_rm)
         return s
 
     def _group_card(self, gi: int):
         g = self.groups[gi]
         _, grid, sub = self._card(tr("group.title", n=gi + 1), self._group_subtitle(g))
-        self._group_views[id(g)] = (grid, sub)
+        reset = ctk.CTkButton(self._cur_head, text=tr("group.reset"), width=70, height=26, corner_radius=8,
+                              font=self.f_small, fg_color="transparent", hover_color=TILE, text_color=ACCENT,
+                              border_width=1, border_color=BORDER, command=lambda: self._reset_group(g))
+        self._group_views[id(g)] = (grid, sub, reset)
         self._cur_gid = id(g)
-        self._fill_group(grid, sub, g)
+        self._fill_group(grid, sub, reset, g)
 
     def _refresh_group(self, g: Optional[core.Group]):
         """Redraw the gallery card of one group (the rest of the list is left alone)."""
@@ -1092,11 +1124,15 @@ class App(ctk.CTk):
         if view:
             try:
                 if view[0].winfo_exists():
-                    self._fill_group(view[0], view[1], g)
+                    self._fill_group(*view, g)
             except Exception:
                 pass
 
-    def _fill_group(self, grid, sub, g: core.Group):
+    def _fill_group(self, grid, sub, reset, g: core.Group):
+        if self._is_changed(g):          # only when the marks differ from the automatic choice
+            reset.pack(side="right")
+        else:
+            reset.pack_forget()
         for w in grid.winfo_children():
             w.destroy()
         sub.configure(text=self._group_subtitle(g))
@@ -1118,14 +1154,16 @@ class App(ctk.CTk):
     @staticmethod
     def _state(p, g) -> str:
         if g is None:
-            return "unique"
-        if p is g.best:
-            return "best"
-        return "remove" if p.remove else "keep"
+            return "best"          # nothing similar: always a best shot, always kept
+        return "remove" if p.remove else "best"
+
+    @staticmethod
+    def _is_only_best(p, g) -> bool:
+        return g is not None and not p.remove and sum(1 for q in g.members if not q.remove) <= 1
 
     def _tile(self, grid, p: core.PhotoInfo, k: int, g: Optional[core.Group]):
         state = self._state(p, g)
-        border = {"best": GREEN, "remove": RED, "keep": AMBER, "unique": TILE}[state]
+        border = {"best": GREEN, "remove": RED}[state]
         tile = ctk.CTkFrame(grid, fg_color=TILE, corner_radius=14, border_width=2, border_color=border)
         tile.grid(row=k // self._cols, column=k % self._cols, padx=6, pady=6, sticky="n")
 
@@ -1145,22 +1183,22 @@ class App(ctk.CTk):
         ctk.CTkLabel(tile, text=meta, font=self.f_small, text_color=MUTED, anchor="w").pack(fill="x", padx=12)
 
         if state == "best":
-            ctk.CTkLabel(tile, text=self._reasons_text(p) or tr("tile.best_overall"), font=self.f_small, text_color=GREEN,
-                         anchor="w", justify="left", wraplength=self._tw).pack(fill="x", padx=12, pady=(0, 10))
-        elif state in ("remove", "keep"):
-            row = ctk.CTkFrame(tile, fg_color="transparent")
-            row.pack(fill="x", padx=10, pady=(4, 10))
-            cb = ctk.CTkCheckBox(row, text=tr("tile.remove"), font=self.f_small, width=20, checkbox_width=18,
-                                 checkbox_height=18, corner_radius=5, fg_color=RED, hover_color=RED_HOVER,
-                                 command=lambda: self._toggle(p, bool(cb.get()), g))
-            if p.remove:
-                cb.select()
-            cb.pack(side="left")
-            ctk.CTkButton(row, text=tr("tile.setbest"), width=96, height=28, corner_radius=8, font=self.f_small,
+            why = tr("tile.unique") if g is None else (self._reasons_text(p) or tr("tile.best_overall"))
+            ctk.CTkLabel(tile, text=why, font=self.f_small, text_color=GREEN, anchor="w", justify="left",
+                         wraplength=self._tw).pack(fill="x", padx=12, pady=(0, 4 if g is not None else 10))
+        if g is None:
+            return
+        if state == "best":
+            only = self._is_only_best(p, g)
+            ctk.CTkButton(tile, text=tr("tile.unmark"), height=28, corner_radius=8, font=self.f_small,
                           fg_color="transparent", hover_color=BORDER, text_color=TEXT, border_width=1,
-                          border_color=BORDER, command=lambda: self._make_best(g, p)).pack(side="right")
+                          border_color=BORDER, text_color_disabled=MUTED, state="disabled" if only else "normal",
+                          command=lambda: self._set_best(g, p, False)).pack(fill="x", padx=10, pady=(0, 10))
         else:
-            ctk.CTkFrame(tile, fg_color="transparent", height=8).pack()
+            ctk.CTkButton(tile, text=tr("tile.markbest"), height=28, corner_radius=8, font=self.f_small,
+                          fg_color="transparent", hover_color=BORDER, text_color=GREEN, border_width=1,
+                          border_color=GREEN, command=lambda: self._set_best(g, p, True)
+                          ).pack(fill="x", padx=10, pady=(4, 10))
 
     def _base(self, p: core.PhotoInfo) -> Image.Image:
         key = (p.path, self._tw)
@@ -1180,18 +1218,27 @@ class App(ctk.CTk):
         return b
 
     # ======================================================= user decisions
-    def _toggle(self, p, value, g):
-        p.remove = value
+    def _set_best(self, g: core.Group, p: core.PhotoInfo, value: bool):
+        """Mark or unmark a photo of a group as best shot. Marked photos are kept, the rest removed."""
+        if g is None or value == (not p.remove):
+            return
+        if not value and self._is_only_best(p, g):
+            return                     # every group keeps at least one photo
+        p.remove = not value
+        if value and p is not g.best:
+            p.reasons, p.reason_keys = "chosen by you", ["manual"]
         self._refresh_group(g)
         self._refresh()
 
-    def _make_best(self, g: core.Group, p: core.PhotoInfo):
-        if g is None or p is g.best:
-            return
-        old = g.best
-        g.others = [old] + [o for o in g.others if o is not p]
-        old.remove, old.reasons, old.reason_keys = True, "", []
-        g.best, p.remove, p.reasons, p.reason_keys = p, False, "chosen by you", ["manual"]
+    @staticmethod
+    def _is_changed(g: core.Group) -> bool:
+        return any(p.remove == (p is g.best) for p in g.members)
+
+    def _reset_group(self, g: core.Group):
+        """Back to the automatic choice: only the app's own best shot is kept."""
+        self._close_preview()
+        for p in g.members:
+            p.remove = p is not g.best
         self._refresh_group(g)
         self._refresh()
 
@@ -1221,11 +1268,10 @@ class App(ctk.CTk):
         pv = SimpleNamespace(idx=next(i for i, x in enumerate(photos) if x is p), cache={}, img=None)
         multi = len(photos) > 1
 
-        w = 1120
-        h = max(640, min(860, self.winfo_screenheight() - 110))
+        win = ctk.CTkToplevel(self, fg_color=BG)
+        w, h = fit(win, 1120, 860, self)
         img_w, img_h = w - 200, h - 250
-        win = self._preview = ctk.CTkToplevel(self, fg_color=BG)
-        win.geometry(f"{w}x{h}+{max(0, self.winfo_rootx() + 60)}+{max(0, self.winfo_rooty() + 20)}")
+        self._preview = win
         win.resizable(False, False)
         win.transient(self)
 
@@ -1264,12 +1310,8 @@ class App(ctk.CTk):
         # --- actions for the photo being shown
         bar = ctk.CTkFrame(win, fg_color="transparent")
         bar.pack(pady=(0, 6))
-        chk_var = ctk.BooleanVar(value=True)
-        chk = ctk.CTkCheckBox(bar, text=tr("pv.remove"), variable=chk_var, font=self.f_body,
-                              checkbox_width=22, checkbox_height=22, corner_radius=6, fg_color=RED,
-                              hover_color=RED_HOVER, command=lambda: toggle())
-        btn_best = ctk.CTkButton(bar, text=tr("pv.setbest"), height=38, corner_radius=10, font=self.f_btn,
-                                 fg_color=GREEN, hover_color=GREEN, command=lambda: make_best())
+        btn_best = ctk.CTkButton(bar, height=38, width=210, corner_radius=10, font=self.f_btn,
+                                 command=lambda: toggle_best())
         btn_view = ctk.CTkButton(bar, text=tr("pv.viewer"), height=38, corner_radius=10, font=self.f_body,
                                  fg_color=CARD, hover_color=TILE, text_color=TEXT, border_width=1,
                                  border_color=BORDER, command=lambda: self._open_path(photos[pv.idx].path))
@@ -1289,8 +1331,7 @@ class App(ctk.CTk):
                                           n=len(photos)))
             else:
                 lbl_pos.configure(text=tr("pv.unique"))
-            tag = {"best": ("pv.tag.best", GREEN), "remove": ("pv.tag.remove", RED),
-                   "keep": ("pv.tag.keep", AMBER), "unique": ("pv.tag.unique", MUTED)}[state]
+            tag = {"best": ("pv.tag.best", GREEN), "remove": ("pv.tag.remove", RED)}[state]
             lbl_state.configure(text=tr(tag[0]), fg_color=tag[1])
             try:
                 im = pv.cache.get(ph.path)
@@ -1312,11 +1353,16 @@ class App(ctk.CTk):
             lbl_info.configure(text=info)
             btn_back.configure(state="normal" if pv.idx > 0 else "disabled")
             btn_next.configure(state="normal" if pv.idx < len(photos) - 1 else "disabled")
-            for wdg in (chk, btn_best, btn_view, btn_close):
+            for wdg in (btn_best, btn_view, btn_close):
                 wdg.pack_forget()
-            if g is not None and state != "best":
-                chk_var.set(ph.remove)
-                chk.pack(side="left", padx=(0, 18))
+            if g is not None:
+                if state == "best":
+                    btn_best.configure(text=tr("pv.unmark"), fg_color=CARD, hover_color=TILE, text_color=TEXT,
+                                       border_width=1, border_color=BORDER, text_color_disabled=MUTED,
+                                       state="disabled" if self._is_only_best(ph, g) else "normal")
+                else:
+                    btn_best.configure(text=tr("pv.markbest"), fg_color=GREEN, hover_color=GREEN,
+                                       text_color="white", border_width=0, state="normal")
                 btn_best.pack(side="left", padx=6)
             btn_view.pack(side="left", padx=6)
             btn_close.pack(side="left", padx=6)
@@ -1326,12 +1372,9 @@ class App(ctk.CTk):
                 pv.idx = i
                 show()
 
-        def toggle():
-            self._toggle(photos[pv.idx], bool(chk_var.get()), g)
-            show()
-
-        def make_best():
-            self._make_best(g, photos[pv.idx])
+        def toggle_best():
+            ph = photos[pv.idx]
+            self._set_best(g, ph, ph.remove)
             show()
 
         win.bind("<Left>", lambda e: go(pv.idx - 1))
@@ -1345,7 +1388,7 @@ class App(ctk.CTk):
     def _confirm(self, title: str, message: str, ok_text: str, danger: bool) -> bool:
         win = ctk.CTkToplevel(self, fg_color=CARD)
         win.title(title)
-        win.geometry("480x240")
+        fit(win, 480, 240, self)
         win.resizable(False, False)
         win.transient(self)
         result = {"ok": False}
@@ -1420,11 +1463,15 @@ class App(ctk.CTk):
         gone = {id(p) for p in done}
         kept = []
         for g in self.groups:
-            g.others = [p for p in g.others if id(p) not in gone]
-            if g.others:
+            left = [p for p in g.members if id(p) not in gone]
+            if len(left) > 1:
+                if left[0] is not g.best:        # the automatic best shot was removed: choose again
+                    core.score_group(left)
+                    left.sort(key=core._sort_key)
+                g.best, g.others = left[0], left[1:]
                 kept.append(g)
             else:
-                self.uniques.append(g.best)
+                self.uniques.extend(left)
         self.uniques.sort(key=lambda p: p.path.lower())
         self.groups = kept
         self.n_scanned -= len(done)
@@ -1445,6 +1492,87 @@ class App(ctk.CTk):
         self._refresh()
         self._rebuild(page=self._cur_page)
 
+    # ============================================================== settings
+    def _open_settings(self):
+        """Settings window: which graphics card may be used."""
+        old = getattr(self, "_settings", None)
+        try:
+            if old is not None and old.winfo_exists():
+                old.lift()
+                return
+        except Exception:
+            pass
+        w = 500
+        win = self._settings = ctk.CTkToplevel(self, fg_color=BG)
+        win.title(tr("set.title"))
+        win.transient(self)
+        ctk.CTkLabel(win, text=tr("set.title"), font=self.f_h1, text_color=TEXT, anchor="w").pack(
+            fill="x", padx=28, pady=(20, 8))
+        ctk.CTkButton(win, text=tr("about.close"), height=36, width=96, corner_radius=10, font=self.f_body,
+                      fg_color=CARD, hover_color=TILE, text_color=TEXT, border_width=1, border_color=BORDER,
+                      command=win.destroy).pack(side="bottom", pady=(12, 18))
+        body = ScrollBody(win)
+        body.pack(fill="both", expand=True, padx=(28, 12))
+        card = ctk.CTkFrame(body, fg_color=CARD, corner_radius=16, border_width=1, border_color=BORDER)
+        card.pack(fill="x", padx=(0, 16))
+        ctk.CTkLabel(card, text=tr("set.gpu"), font=self.f_h2, text_color=TEXT, anchor="w").pack(
+            fill="x", padx=18, pady=(12, 0))
+        body.wrap(ctk.CTkLabel(card, text=tr("set.gpu.text"), font=self.f_small, text_color=MUTED, anchor="w",
+                               height=0, justify="left", wraplength=w - 100), 60).pack(fill="x", padx=18, pady=(2, 6))
+        cards = gpu.devices()
+        found = tr("set.found", name=", ".join(dict.fromkeys(d.name for d in cards))) if cards else tr("set.notfound")
+        body.wrap(ctk.CTkLabel(card, text=found, font=self.f_small, text_color=GREEN if cards else MUTED,
+                               anchor="w", height=0, justify="left", wraplength=w - 100), 60).pack(fill="x", padx=18, pady=(0, 8))
+        rows = ctk.CTkFrame(card, fg_color="transparent")
+        rows.pack(fill="x", padx=12, pady=(0, 12))
+        note = ctk.CTkLabel(body, text="", font=self.f_small, height=0, justify="left", anchor="w",
+                            wraplength=w - 60)
+        body.wrap(note, 24).pack(fill="x", padx=2, pady=(10, 0))
+
+        def choose(m):
+            gpu.set_mode(m)
+            show()
+
+        def show():
+            for ch in rows.winfo_children():
+                ch.destroy()
+            for m in gpu.MODES:
+                usable = m in ("auto", "off") or gpu.pick(m) is not None
+                on = m == gpu.mode
+                row = ctk.CTkFrame(rows, fg_color=SELECTED if on else TILE, corner_radius=10, border_width=1,
+                                   border_color=ACCENT if on else TILE)
+                row.pack(fill="x", pady=2)
+                dot = ctk.CTkFrame(row, width=16, height=16, corner_radius=8, border_width=5 if on else 2,
+                                   fg_color=CARD, border_color=ACCENT if on else BORDER)
+                dot.pack(side="left", padx=(14, 0), pady=14)
+                texts = ctk.CTkFrame(row, fg_color="transparent")
+                texts.pack(side="left", fill="x", expand=True, padx=12, pady=6)
+                a = ctk.CTkLabel(texts, text=tr("set." + m), font=self.f_body, height=18, anchor="w",
+                                 text_color=TEXT if usable else MUTED)
+                b = ctk.CTkLabel(texts, text=tr(f"set.{m}.d") if usable else tr("set.missing"),
+                                 font=self.f_small, height=16, anchor="w", text_color=MUTED)
+                a.pack(fill="x")
+                b.pack(fill="x")
+                if usable:
+                    for part in (row, dot, texts, a, b):
+                        part.bind("<Button-1>", lambda e, k=m: choose(k))
+            if gpu.crashed:
+                note.configure(text=tr("set.crashed"), text_color=RED)
+            elif gpu.needs_restart():
+                note.configure(text=tr("set.restart", name=gpu.pick(gpu.mode).name), text_color=ACCENT)
+            elif gpu.last_used:
+                note.configure(text=tr("set.last.gpu", name=gpu.last_used), text_color=MUTED)
+            elif gpu.last_reason != "none":
+                note.configure(text=tr("set.last.cpu", why=tr("set.why." + gpu.last_reason)), text_color=MUTED)
+
+        show()
+        if not note.cget("text"):
+            note.configure(text=" \n ")          # room for a message that appears after a click
+        fit_to_content(win, body, w, self, (400, 300))
+        body.bind_keys(win)
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.after(150, lambda: (win.lift(), win.focus_force()))
+
     # ================================================================= about
     def _open_about(self):
         """About window: name, version, author, project link."""
@@ -1455,52 +1583,52 @@ class App(ctk.CTk):
                 return
         except Exception:
             pass
-        w, h = 460, 560
+        w = 460
         win = self._about = ctk.CTkToplevel(self, fg_color=CARD)
         win.title(tr("about.title", name=tr("app.name")))
-        x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
-        y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 3)
-        win.geometry(f"{w}x{h}+{x}+{y}")
-        win.resizable(False, False)
         win.transient(self)
-
-        ctk.CTkLabel(win, text="◆", font=ctk.CTkFont(size=54), text_color=ACCENT).pack(pady=(30, 0))
-        ctk.CTkLabel(win, text=tr("app.name"), font=self.f_h1, text_color=TEXT).pack(pady=(4, 0))
-        ctk.CTkLabel(win, text=tr("about.version", v=APP_VERSION), font=self.f_body,
-                     text_color=TEXT).pack(pady=(4, 0))
-        ctk.CTkLabel(win, text=tr("about.released", date=changelog.format_date(changelog.LATEST["date"],
-                                                                                 i18n.get_language())),
-                     font=self.f_small, text_color=MUTED).pack(pady=(1, 0))
-        ctk.CTkButton(win, text=tr("about.changelog"), width=92, height=26, corner_radius=8, font=self.f_small,
-                      fg_color="transparent", hover_color=TILE, text_color=ACCENT, border_width=1,
-                      border_color=BORDER, command=self._open_changelog).pack(pady=(10, 0))
-        ctk.CTkLabel(win, text=tr("app.tagline"), font=self.f_body, text_color=TEXT).pack(pady=(16, 0))
-        ctk.CTkFrame(win, height=1, fg_color=BORDER).pack(fill="x", padx=40, pady=18)
-
-        ctk.CTkLabel(win, text=tr("about.desc"), font=self.f_body, text_color=MUTED, justify="center",
-                     wraplength=w - 90).pack(padx=40)
-        who = ctk.CTkLabel(win, text=tr("about.created", author=APP_AUTHOR), font=self.f_h2, text_color=ACCENT,
-                           cursor="hand2")
-        who.pack(pady=(20, 0))
-        who.bind("<Button-1>", lambda e: webbrowser.open(APP_URL))
-        ctk.CTkLabel(win, text=tr("about.built", libs=APP_LIBS), font=self.f_small, text_color=MUTED,
-                     justify="center", wraplength=w - 90).pack(pady=(14, 0))
-        ctk.CTkLabel(win, text=tr("about.copyright", year=APP_YEAR, author=APP_AUTHOR), font=self.f_small,
-                     text_color=MUTED).pack(pady=(6, 0))
-
         bar = ctk.CTkFrame(win, fg_color="transparent")
-        bar.pack(side="bottom", pady=(0, 24))
+        bar.pack(side="bottom", pady=(16, 24))
         ctk.CTkButton(bar, text=tr("about.github"), height=38, corner_radius=10, font=self.f_btn,
                       fg_color=ACCENT, hover_color=ACCENT_HOVER,
                       command=lambda: webbrowser.open(APP_REPO_URL)).pack(side="left", padx=6)
         ctk.CTkButton(bar, text=tr("about.close"), height=38, width=96, corner_radius=10, font=self.f_body,
                       fg_color="transparent", hover_color=TILE, text_color=TEXT, border_width=1,
                       border_color=BORDER, command=win.destroy).pack(side="left", padx=6)
+        body = ScrollBody(win)
+        body.pack(fill="both", expand=True)
+
+        ctk.CTkLabel(body, text="◆", font=ctk.CTkFont(size=54), text_color=ACCENT).pack(pady=(30, 0))
+        ctk.CTkLabel(body, text=tr("app.name"), font=self.f_h1, text_color=TEXT).pack(pady=(4, 0))
+        ctk.CTkLabel(body, text=tr("about.version", v=APP_VERSION), font=self.f_body,
+                     text_color=TEXT).pack(pady=(4, 0))
+        ctk.CTkLabel(body, text=tr("about.released", date=changelog.format_date(changelog.LATEST["date"],
+                                                                                 i18n.get_language())),
+                     font=self.f_small, text_color=MUTED).pack(pady=(1, 0))
+        ctk.CTkButton(body, text=tr("about.changelog"), width=92, height=26, corner_radius=8, font=self.f_small,
+                      fg_color="transparent", hover_color=TILE, text_color=ACCENT, border_width=1,
+                      border_color=BORDER, command=self._open_changelog).pack(pady=(10, 0))
+        ctk.CTkLabel(body, text=tr("app.tagline"), font=self.f_body, text_color=TEXT).pack(pady=(16, 0))
+        ctk.CTkFrame(body, height=1, fg_color=BORDER).pack(fill="x", padx=40, pady=18)
+
+        ctk.CTkLabel(body, text=tr("about.desc"), font=self.f_body, text_color=MUTED, justify="center",
+                     wraplength=w - 90).pack(padx=40)
+        who = ctk.CTkLabel(body, text=tr("about.created", author=APP_AUTHOR), font=self.f_h2, text_color=ACCENT,
+                           cursor="hand2")
+        who.pack(pady=(20, 0))
+        who.bind("<Button-1>", lambda e: webbrowser.open(APP_URL))
+        ctk.CTkLabel(body, text=tr("about.built", libs=APP_LIBS), font=self.f_small, text_color=MUTED,
+                     justify="center", wraplength=w - 90).pack(pady=(14, 0))
+        ctk.CTkLabel(body, text=tr("about.copyright", year=APP_YEAR, author=APP_AUTHOR), font=self.f_small,
+                     text_color=MUTED).pack(pady=(6, 0))
+
+        fit_to_content(win, body, w, self, (380, 300))
+        body.bind_keys(win)
         win.bind("<Escape>", lambda e: win.destroy())
         win.after(150, lambda: (win.lift(), win.focus_force()))
 
     def _close_about(self):
-        for name in ("_changelog", "_about"):
+        for name in ("_changelog", "_about", "_settings"):
             win = getattr(self, name, None)
             setattr(self, name, None)
             try:
@@ -1523,29 +1651,26 @@ class App(ctk.CTk):
         entries = changelog.CHANGELOG
         per = max(1, changelog.PER_PAGE)
         n_pages = max(1, -(-len(entries) // per))
-        w, h = 700, 660
+        w = 700
         win = self._changelog = ctk.CTkToplevel(self, fg_color=BG)
         win.title(f"{tr('cl.title')}  —  {tr('app.name')}")
-        x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2) + 24
-        y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 4) + 24
-        win.geometry(f"{w}x{h}+{x}+{y}")
-        win.resizable(False, False)
         win.transient(self)
-        st = SimpleNamespace(page=0, h=0)
+        st = SimpleNamespace(page=0)
 
         ctk.CTkLabel(win, text=tr("cl.title"), font=self.f_h1, text_color=TEXT, anchor="w").pack(
             fill="x", padx=30, pady=(20, 0))
         ctk.CTkLabel(win, text=tr("cl.subtitle"), font=self.f_body, text_color=MUTED, anchor="w").pack(
             fill="x", padx=30, pady=(2, 10))
 
-        body = ctk.CTkFrame(win, fg_color="transparent")
-        body.pack(fill="both", expand=True, padx=30)
-        pager = ctk.CTkFrame(win, fg_color="transparent")
-        pager.pack(pady=(12, 0))
+        # bottom rows first, so they stay visible when the window is small
+        ctk.CTkLabel(win, text=tr("cl.hint"), font=self.f_small, text_color=MUTED).pack(side="bottom", pady=(0, 12))
         ctk.CTkButton(win, text=tr("about.close"), height=36, width=96, corner_radius=10, font=self.f_body,
                       fg_color=CARD, hover_color=TILE, text_color=TEXT, border_width=1, border_color=BORDER,
-                      command=win.destroy).pack(pady=(8, 6))
-        ctk.CTkLabel(win, text=tr("cl.hint"), font=self.f_small, text_color=MUTED).pack(pady=(0, 12))
+                      command=win.destroy).pack(side="bottom", pady=(8, 6))
+        pager = ctk.CTkFrame(win, fg_color="transparent")
+        pager.pack(side="bottom", pady=(12, 0))
+        body = ScrollBody(win)
+        body.pack(fill="both", expand=True, padx=(30, 12))
 
         def render():
             for ch in body.winfo_children():
@@ -1554,7 +1679,7 @@ class App(ctk.CTk):
             for idx in range(first, min(first + per, len(entries))):
                 e = entries[idx]
                 card = ctk.CTkFrame(body, fg_color=CARD, corner_radius=16, border_width=1, border_color=BORDER)
-                card.pack(fill="x", pady=(0, 12))
+                card.pack(fill="x", padx=(0, 18), pady=(0, 12))
                 head = ctk.CTkFrame(card, fg_color="transparent")
                 head.pack(fill="x", padx=22, pady=(14, 0))
                 ctk.CTkLabel(head, text=tr("cl.version", v=e["version"]), font=self.f_h1,
@@ -1566,7 +1691,8 @@ class App(ctk.CTk):
                              font=self.f_small, text_color=MUTED, anchor="w").pack(fill="x", padx=22, pady=(2, 0))
                 title = changelog.pick(e.get("title", {}), lang)
                 if title:
-                    ctk.CTkLabel(card, text=title, font=self.f_h2, text_color=ACCENT, anchor="w").pack(
+                    body.wrap(ctk.CTkLabel(card, text=title, font=self.f_h2, text_color=ACCENT, anchor="w",
+                                           justify="left", wraplength=w - 120), 70).pack(
                         fill="x", padx=22, pady=(8, 2))
                 items = changelog.pick(e.get("changes", {}), lang)
                 lines = ctk.CTkFrame(card, fg_color="transparent")
@@ -1576,8 +1702,8 @@ class App(ctk.CTk):
                     row.pack(fill="x", pady=3)
                     ctk.CTkLabel(row, text="•", font=self.f_body, text_color=ACCENT, width=16, height=0,
                                  anchor="n").pack(side="left", anchor="n")
-                    ctk.CTkLabel(row, text=text, font=self.f_body, text_color=TEXT, anchor="w", height=0,
-                                 justify="left", wraplength=w - 130).pack(side="left", fill="x", expand=True)
+                    body.wrap(ctk.CTkLabel(row, text=text, font=self.f_body, text_color=TEXT, anchor="w", height=0,
+                                           justify="left", wraplength=w - 140), 90).pack(side="left", fill="x", expand=True)
             for ch in pager.winfo_children():
                 ch.destroy()
 
@@ -1596,13 +1722,8 @@ class App(ctk.CTk):
                 else:
                     chip(str(k + 1), (lambda kk=k: go(kk)), active=(k == st.page))
             chip("›", lambda: go(st.page + 1), enabled=st.page < n_pages - 1, width=36)
-            fit()
-
-        def fit():
-            win.update_idletasks()
-            limit = max(480, self.winfo_screenheight() - 90)
-            st.h = min(limit, max(st.h, win.winfo_reqheight()))
-            win.geometry(f"{w}x{st.h}")
+            body.natural_height()          # wrap the new texts
+            body.top()
 
         def go(page):
             if 0 <= page < n_pages and page != st.page:
@@ -1610,6 +1731,8 @@ class App(ctk.CTk):
                 render()
 
         render()
+        fit_to_content(win, body, w, self, (440, 320), 760)
+        body.bind_keys(win)
         win.bind("<Left>", lambda e: go(st.page - 1))
         win.bind("<Right>", lambda e: go(st.page + 1))
         win.bind("<Escape>", lambda e: win.destroy())

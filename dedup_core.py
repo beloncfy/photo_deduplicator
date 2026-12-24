@@ -15,7 +15,7 @@ Pipeline
   4. In each group pick the Best Shot in a strict order of priority (see score_group):
        1) sharpest / clearest photo,
        2) if people are in the photos: complete, uncovered faces looking at the camera with
-          eyes open, then smiling,
+          eyes open, then smiling; larger (main) people count more than small background ones,
        3) everything else (exposure, contrast, noise, composition, resolution ...).
      Every photo marked for removal is directly similar to the photo that is kept
      (no "chain" grouping of unrelated pictures).
@@ -46,11 +46,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
+
+import faces as faces_ai
+import gpu
+import settings
 
 try:
     from pillow_heif import register_heif_opener
@@ -66,9 +70,10 @@ SUPPORTED_EXT = {".jpg", ".jpeg", ".jpe", ".png", ".heic", ".heif"}
 DUPLICATES_DIR_NAME = "_Duplicates"
 REPORT_NAME = "dedup_report.csv"
 ANALYSIS_SIZE = 1024  # long side (px) used for quality analysis
+MAX_WORKERS = 16  # photos analysed at the same time (at most one per CPU thread)
 THUMB_SIZE = 256  # long side (px) of the thumbnail stored in the cache
 # Bump when the analysis changes so stale cache entries are recomputed.
-ANALYSIS_VERSION = 5
+ANALYSIS_VERSION = 8
 
 # Similarity presets: (max pHash distance, max dHash distance, max colour diff,
 #                      burst extra hash tolerance, burst window seconds)
@@ -78,46 +83,15 @@ LEVELS = {
     "loose": (14, 18, 0.45, 8, 8.0),
 }
 
-# --------------------------------------------------------------------------- #
-#  Face detector (OpenCV Haar cascades, bundled with opencv-python 4.x)
-# --------------------------------------------------------------------------- #
-
-
-def _cascade_dir() -> str:
-    candidates = []
-    if getattr(sys, "frozen", False):  # PyInstaller
-        base = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
-        candidates.append(os.path.join(base, "cv2", "data"))
-    try:
-        candidates.append(cv2.data.haarcascades)
-    except Exception:
-        pass
-    for c in candidates:
-        if c and os.path.isfile(os.path.join(c, "haarcascade_frontalface_default.xml")):
-            return c
-    return ""
-
-
-_CASCADE_DIR = _cascade_dir()
-
-
-def _load_cascade(name: str) -> Optional[cv2.CascadeClassifier]:
-    if not _CASCADE_DIR:
-        return None
-    c = cv2.CascadeClassifier(os.path.join(_CASCADE_DIR, name))
-    return None if c.empty() else c
-
-
-# Cascade objects are not guaranteed thread-safe -> one set per thread.
-_tls = threading.local()
-
-
-def _cascades():
-    if not hasattr(_tls, "face"):
-        _tls.face = _load_cascade("haarcascade_frontalface_default.xml")
-        _tls.eye = _load_cascade("haarcascade_eye.xml")
-        _tls.smile = _load_cascade("haarcascade_smile.xml")
-    return _tls.face, _tls.eye, _tls.smile
+def _gpu_test(paths: List[str]) -> Optional[Callable[[], object]]:
+    """A single face search on the first readable photo, used to time the graphics card."""
+    for p in paths[:5]:
+        try:
+            img = faces_ai.shrink(load_for_analysis(p)[0])[0]
+        except Exception:
+            continue
+        return lambda: faces_ai.search(img)
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -135,7 +109,7 @@ class PhotoInfo:
     phash: int = 0
     dhash: int = 0
     color: Optional[np.ndarray] = None  # normalised 8x8 colour layout (64x3)
-    metrics: Dict[str, float] = field(default_factory=dict)
+    metrics: Dict[str, Any] = field(default_factory=dict)
     score: float = 0.0
     reasons: str = ""                 # English text (used by the CSV report / command line)
     reason_keys: List[str] = field(default_factory=list)   # language-neutral keys, translated by the UI
@@ -241,13 +215,7 @@ def thumb_from_file(path: str) -> Image.Image:
 
 
 def default_cache_path() -> str:
-    env = os.environ.get("PHOTO_DEDUP_CACHE")
-    if env:
-        return env
-    if sys.platform.startswith("win"):
-        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-        return os.path.join(base, "PhotoDeduplicator", "cache.db")
-    return os.path.join(os.path.expanduser("~"), ".cache", "photo_deduplicator", "cache.db")
+    return settings.cache_path()
 
 
 def _key(path: str) -> str:
@@ -435,28 +403,31 @@ def _spectral_saliency(gray: np.ndarray) -> np.ndarray:
     return sal / total if total > 0 else np.full_like(sal, 1.0 / sal.size)
 
 
-def _face_visibility(face_rgb: np.ndarray) -> float:
+def _face_visibility(rgb: np.ndarray, face) -> float:
     """How uncovered the lower face (nose, mouth, chin) is: ~1 = skin like the forehead,
     ~0 = covered by a mask, a hand or an object."""
-    fh, fw = face_rgb.shape[:2]
-    if fh < 24 or fw < 24:
+    if not face.found:
+        return 0.0
+    (tx0, ty0, tx1, ty1), (lx0, ly0, lx1, ly1) = face.forehead, face.lower
+    top_rgb, low_rgb = rgb[ty0:ty1, tx0:tx1], rgb[ly0:ly1, lx0:lx1]
+    if min(top_rgb.shape[:2] + low_rgb.shape[:2]) < 4:
         return 1.0
-    top = (slice(int(.10 * fh), int(.24 * fh)), slice(int(.30 * fw), int(.70 * fw)))   # forehead
-    low = (slice(int(.62 * fh), int(.92 * fh)), slice(int(.28 * fw), int(.72 * fw)))   # mouth and chin
-    lab = cv2.cvtColor(face_rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
-    ref = np.median(lab[top].reshape(-1, 3), axis=0)
-    lw = lab[low].reshape(-1, 3)
+    def to_lab(part):
+        return cv2.cvtColor(part.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB).reshape(-1, 3)
+
+    ref = np.median(to_lab(top_rgb), axis=0)
+    lw = to_lab(low_rgb)
     # colour difference to the forehead skin (lightness counts less: shading varies)
     d = np.sqrt(((lw[:, 1:] - ref[1:]) ** 2).sum(axis=1) + (0.35 * (lw[:, 0] - ref[0])) ** 2)
     match = float((d < 14).mean())
     # second opinion: a general skin-colour test, for when hair covers the forehead
-    ycc = cv2.cvtColor(face_rgb, cv2.COLOR_RGB2YCrCb)
 
-    def skin(region):
+    def skin(part):
+        region = cv2.cvtColor(np.ascontiguousarray(part), cv2.COLOR_RGB2YCrCb)
         cr, cb = region[..., 1], region[..., 2]
         return float(((cr >= 133) & (cr <= 180) & (cb >= 77) & (cb <= 135)).mean())
 
-    up_s, low_s = skin(ycc[top]), skin(ycc[low])
+    up_s, low_s = skin(top_rgb), skin(low_rgb)
     generic = min(1.0, low_s / max(up_s, 0.25)) if up_s > 0.3 else 0.0
     return float(np.clip(max(match, generic) / 0.6, 0.0, 1.0))
 
@@ -531,53 +502,36 @@ def analyse_image(path: str) -> PhotoInfo:
         m["filesize"] = math.log(max(1, info.file_size))
 
         # --- faces ----------------------------------------------------------
-        face_c, eye_c, smile_c = _cascades()
-        faces = []
-        if face_c is not None:
-            geq = cv2.equalizeHist(gray)
-            min_side = max(24, int(min(h, w) * 0.05))
-            det = face_c.detectMultiScale(geq, scaleFactor=1.1, minNeighbors=6, minSize=(min_side, min_side))
-            faces = sorted([tuple(map(int, f)) for f in det], key=lambda f: -f[2] * f[3])[:8]
+        found = faces_ai.find(rgb)
+        faces = [f.box for f in found]
         m["face_count"] = float(len(faces))
         eyes_scores, smile_scores, fsharp, visible_scores, cut = [], [], [], [], 0
         attention, looking = 0.0, 0
+        people = []   # one [size, ready, expression] per face, for score_group
         cxs, cys, ws = [], [], []
-        for (fx, fy, fw, fh) in faces:
-            roi = gray[fy:fy + fh, fx:fx + fw]
+        for face in found:
+            fx, fy, fw, fh = face.box
             # complete face: not cut off by the photo's edge and not covered (mask, hand, object)
             mx, my = w * 0.01, h * 0.01
             is_cut = fx <= mx or fy <= my or fx + fw >= w - mx or fy + fh >= h - my
             cut += 1 if is_cut else 0
-            visible = _face_visibility(rgb[fy:fy + fh, fx:fx + fw])
+            x0, y0, x1, y1 = max(0, fx), max(0, fy), min(w, fx + fw), min(h, fy + fh)
+            if x1 - x0 < 8 or y1 - y0 < 8:
+                x0, y0, x1, y1 = 0, 0, w, h
+            roi = gray[y0:y1, x0:x1]
+            visible = _face_visibility(rgb, face)
             visible_scores.append(visible)
-            complete = visible * (0.6 if is_cut else 1.0)
-            eyes_val, facing = 0.0, 0.6
-            if eye_c is not None:
-                upper = roi[: int(fh * 0.55), :]
-                eyes = eye_c.detectMultiScale(upper, scaleFactor=1.1, minNeighbors=5,
-                                              minSize=(max(8, fw // 10), max(8, fw // 10)))
-                # at most one eye per side of the face (two hits on the same eye count once)
-                left = [e for e in eyes if e[0] + e[2] / 2 < fw / 2]
-                right = [e for e in eyes if e[0] + e[2] / 2 >= fw / 2]
-                pick = [max(side, key=lambda e: e[2] * e[3]) for side in (left, right) if len(side)]
-                eyes_val = len(pick) / 2.0
-                if len(pick) == 2:
-                    # looking at the camera: the eyes sit symmetrically around the middle of the face
-                    mid = sum(e[0] + e[2] / 2 for e in pick) / 2
-                    offset = abs(mid - fw / 2) / (fw / 2)
-                    facing = float(np.clip(1.0 - offset / 0.4, 0.0, 1.0))
-            eyes_scores.append(eyes_val)
-            smiling = 0.0
-            if smile_c is not None and visible >= 0.5:   # a covered mouth cannot be judged
-                lower = roi[int(fh * 0.55):, :]
-                sm = smile_c.detectMultiScale(lower, scaleFactor=1.15, minNeighbors=18,
-                                              minSize=(max(10, fw // 5), max(6, fh // 10)))
-                smiling = 1.0 if len(sm) else 0.0
+            eyes_scores.append(face.eyes_open)
+            smiling = face.smile if visible >= 0.5 else 0.0      # a covered mouth cannot be judged
             smile_scores.append(smiling)
-            # 1.0 = complete face, looking at the camera, both eyes open, smiling
-            face_q = complete * facing * eyes_val * (0.6 + 0.4 * smiling)
-            attention += face_q
-            looking += 1 if complete * facing * eyes_val >= 0.5 else 0
+            # ready: 1.0 = complete face, looking at the camera, both eyes open
+            ready = visible * (0.6 if is_cut else 1.0) * face.facing * face.eyes_open
+            # expression: 1.0 = smile, 0.6 = neutral, 0.3 = puckered lips or mouth open in mid-word
+            look = 0.6 + 0.4 * smiling - 0.3 * face.odd * (1.0 - smiling)
+            people.append([round(math.sqrt(max(1, fw * fh)) / max(h, w), 4), round(float(ready), 4),
+                           round(float(look), 4)])
+            attention += ready * look
+            looking += 1 if ready >= 0.5 else 0
             fr = cv2.resize(roi, (128, 128), interpolation=cv2.INTER_AREA)
             fsharp.append(math.log1p(_lap_var(_contrast_normalised(fr))))
             cxs.append((fx + fw / 2) / w)
@@ -587,6 +541,7 @@ def analyse_image(path: str) -> PhotoInfo:
         # people score: sum over faces of (complete x looking x eyes open x smile bonus), 0..1 each
         m["attention"] = float(attention)
         m["looking"] = float(looking)
+        m["people"] = people
         m["face_visible"] = float(np.mean(visible_scores)) if visible_scores else 0.0
         m["smile"] = float(np.mean(smile_scores)) if smile_scores else 0.0
         m["face_sharpness"] = float(np.mean(fsharp)) if fsharp else 0.0
@@ -687,7 +642,10 @@ def connected_components(adj: Dict[int, set]) -> List[List[int]]:
 #    a noticeably blurrier photo can never win, whatever else it has.
 # 2. People: among those, the photos with the most complete, uncovered faces looking at the camera
 #    with their eyes open stay in the running, and a smile counts on top (within TOL_ATTENTION).
-#    Per face: complete (not covered / not cut off) x looking x eyes open x (0.6 + 0.4 x smiling).
+#    Per face: complete (not covered / not cut off) x looking x eyes open x expression (smile 1.0, neutral 0.6,
+#    puckered lips 0.3). The values come from the networks in faces.py.
+#    Each face is weighted by its size relative to the main person (person_weight). First the photos
+#    where most large people are ready (within TOL_READY), then smiles (within TOL_ATTENTION).
 # 3. Everything else, weighted as before (REST_WEIGHTS), decides among the remaining photos.
 # The 0-100 score follows the same order: tier-1 survivors always score above everyone else,
 # tier-2 survivors above the rest of tier 1, so the photo with the highest score is the best shot.
@@ -695,6 +653,8 @@ TOL_CLARITY = 0.35      # log-sharpness units: about a 0.6 px blur, not visible 
 TOL_ATTENTION = 0.2     # smaller than a smile (0.4 per face), so a smile decides between equals
 CLARITY_SCALE = 0.8     # a clearly visible sharpness difference
 ATTENTION_SCALE = 1.0   # one whole person
+TOL_READY = 0.28        # less than one large person not looking / eyes closed
+LARGE_PERSON = 0.6      # a face at least this big (side, relative to the main person) is "large"
 
 REST_WEIGHTS = {
     "exposure": 0.13,
@@ -709,6 +669,7 @@ REST_FACE_WEIGHTS = {       # smile and covered faces are part of step 2
     "face_sharpness": 0.10,
     "face_count": 0.05,
     "face_not_cut": 0.04,
+    "attention": 0.12,       # everyone counted equally: small background people only decide ties
 }
 # Size of a clearly meaningful difference for each metric. Differences smaller than
 # this earn only a proportional share of the metric's weight.
@@ -723,6 +684,7 @@ SCALES = {
     "face_sharpness": 0.8,
     "face_count": 1.0,
     "face_not_cut": 0.5,
+    "attention": 1.0,
 }
 LABELS = {
     "sharpness": "sharp",
@@ -760,14 +722,49 @@ def has_people(members: List[PhotoInfo]) -> bool:
     return clear_face or with_faces >= max(1, math.ceil(len(members) / 2))
 
 
+def person_weight(rel: float) -> float:
+    """How much a person counts; rel = face size relative to the main person of the group.
+
+    Large people count by their size; below LARGE_PERSON the weight drops quickly, so a crowd
+    of small faces in the background cannot outvote a main person."""
+    rel = min(1.0, rel)
+    return rel if rel >= LARGE_PERSON else rel * (rel / LARGE_PERSON) ** 2
+
+
+def people_scores(members: List[PhotoInfo]) -> List[Tuple[float, float, bool, bool]]:
+    """Per photo: (ready, attention, most large people ready, a large person smiles).
+
+    ready     = size-weighted sum of people who are uncovered, facing the camera, eyes open
+    attention = the same, with the smile bonus
+    Sizes are compared within the whole group, so a photo in which the main person looks away
+    (and is not detected) does not promote a background face to main person."""
+    faces = [p.metrics.get("people") or [] for p in members]
+    good = [f[0] for fs in faces for f in fs if f[1] >= 0.5]
+    ref = max(good or [f[0] for fs in faces for f in fs if f[1] > 0] or [f[0] for fs in faces for f in fs] or [1.0])
+    n_large = max([sum(1 for f in fs if f[0] >= LARGE_PERSON * ref) for fs in faces] or [0])
+    out = []
+    for fs in faces:
+        w = [person_weight(f[0] / ref) for f in fs]
+        ready = sum(a * f[1] for a, f in zip(w, fs))
+        att = sum(a * f[1] * f[2] for a, f in zip(w, fs))
+        large_ok = [f for f in fs if f[0] >= LARGE_PERSON * ref and f[1] >= 0.5]
+        out.append((ready, att, len(large_ok) > 0 and len(large_ok) * 2 >= n_large,
+                    any(f[2] >= 0.8 for f in large_ok)))
+    return out
+
+
 def score_group(members: List[PhotoInfo]) -> None:
     """Group-relative scores (0..100) that follow the strict priority above, plus reasons."""
     people = has_people(members)
     clar = [clarity(p) for p in members]
     c_best = max(clar)
     sharp_set = [i for i, c in enumerate(clar) if c_best - c <= TOL_CLARITY]
-    att = [p.metrics.get("attention", 0.0) if people else 0.0 for p in members]
-    a_ref = max(att[i] for i in sharp_set)
+    ppl = people_scores(members)
+    # step 2a: most large people looking with eyes open; 2b: the same including smiles
+    ready = [x[0] if people else 0.0 for x in ppl]
+    att = [x[1] if people else 0.0 for x in ppl]
+    r_ref = max(ready[i] for i in sharp_set)
+    a_ref = max(att[i] for i in sharp_set if r_ref - ready[i] <= TOL_READY)
 
     weights = dict(REST_WEIGHTS)
     if people:
@@ -788,8 +785,13 @@ def score_group(members: List[PhotoInfo]) -> None:
         c_gap = c_best - clar[i]
         p1 = 0.0 if c_gap <= TOL_CLARITY else 41.0 + 19.0 * min(1.0, (c_gap - TOL_CLARITY) / CLARITY_SCALE)
         a_gap = max(0.0, a_ref - att[i])
-        p2 = 0.0 if (not people or a_gap <= TOL_ATTENTION) else \
-            16.0 + 9.0 * min(1.0, (a_gap - TOL_ATTENTION) / ATTENTION_SCALE)
+        r_gap = max(0.0, r_ref - ready[i])
+        if people and r_gap > TOL_READY:
+            p2 = 20.0 + 5.0 * min(1.0, (r_gap - TOL_READY) / ATTENTION_SCALE)
+        elif people and a_gap > TOL_ATTENTION:
+            p2 = 16.0 + 4.0 * min(1.0, (a_gap - TOL_ATTENTION) / ATTENTION_SCALE)
+        else:
+            p2 = 0.0
         p3 = 15.0 * (rest_best - rest[i]) / rest_best if rest_best > 0 else 0.0
         p.score = 100.0 - p1 - p2 - p3
 
@@ -800,10 +802,13 @@ def score_group(members: List[PhotoInfo]) -> None:
             vis = p.metrics.get("face_visible", 0.0)
             if any(vis - q.metrics.get("face_visible", vis) >= 0.3 for q in members):
                 keys.append("face_visible")
-            keys.append("looking" if p.metrics.get("looking", 0) >= 1 else "eyes_open")
-            if p.metrics.get("smile", 0.0) > 0:
+            if ppl[i][2]:
+                keys.append("looking")
+            elif p.metrics.get("eyes_open", 0.0) > 0:
+                keys.append("eyes_open")
+            if ppl[i][3]:
                 keys.append("smile")
-        strong = sorted((k for k in weights if norms[k][i] >= 0.75 and weights[k] >= 0.05),
+        strong = sorted((k for k in weights if k != "attention" and norms[k][i] >= 0.75 and weights[k] >= 0.05),
                         key=lambda k: weights[k] * norms[k][i], reverse=True)
         keys += strong[:max(0, 3 - len(keys))]
         p.reason_keys = keys
@@ -829,6 +834,7 @@ def build_groups(photos: List[PhotoInfo], adj: Dict[int, set]) -> List[Group]:
             if not dups:
                 remaining.discard(best)
                 continue
+            photos[best].remove = False   # kept; the user may mark more photos of the group as best
             groups.append(Group(best=photos[best], others=[photos[i] for i in dups]))
             remaining -= {best, *dups}
     groups.sort(key=lambda g: g.best.path.lower())
@@ -873,8 +879,11 @@ def scan(folder: str, recursive: bool = False, level: str = "strict",
     if progress:
         progress(cached, total, f"{cached} photos loaded from cache, analysing {len(todo)}...")
 
-    workers = max(2, min(8, (os.cpu_count() or 4)))
+    workers = max(2, min(MAX_WORKERS, os.cpu_count() or 4))
     cv2.setNumThreads(1)
+    if todo:
+        gpu.start_scan(len(todo), workers, lambda: _gpu_test([p for p, _ in todo]),
+                       lambda: progress(cached, total, "Checking the graphics card...") if progress else None)
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {ex.submit(analyse_image, p): (p, mt) for p, mt in todo}
         for k, f in enumerate(as_completed(futs), 1):
@@ -926,9 +935,14 @@ def _unique_dest(dest: str) -> str:
 def apply_action(groups: List[Group], folder: str, action: str,
                  progress: Optional[ProgressCB] = None,
                  cache: Optional[PhotoCache] = None) -> Tuple[List[PhotoInfo], List[str]]:
-    """Remove every duplicate still ticked for removal (p.remove).
+    """Remove every photo not marked as best (p.remove). At least one photo per group is always kept.
     action: 'move' | 'recycle' | 'delete'. Returns (photos_done, errors)."""
-    todo = [p for g in groups for p in g.others if p.remove]
+    todo = []
+    for g in groups:
+        marked = [p for p in g.members if p.remove]
+        if len(marked) == len(g.members):   # never remove a whole group
+            marked.remove(g.best)
+        todo.extend(marked)
     done: List[PhotoInfo] = []
     errors: List[str] = []
     if action == "recycle":
@@ -967,14 +981,14 @@ def write_report(groups: List[Group], failed: List[PhotoInfo], out_path: str, ac
                     "sharpness", "exposure", "faces", "eyes_open", "smile", "why_best", "action"])
         for gi, g in enumerate(groups, 1):
             for p in g.members:
-                keep = p is g.best
+                keep = not p.remove
                 m = p.metrics
-                decision = "BEST SHOT" if keep else ("REMOVE" if p.remove else "KEEP (user)")
+                decision = "BEST SHOT" if keep else "REMOVE"
                 w.writerow([gi, decision, f"{p.score:.1f}", p.path, p.width, p.height,
                             p.file_size // 1024, f"{m.get('sharpness', 0):.2f}", f"{m.get('exposure', 0):.2f}",
                             int(m.get("face_count", 0)), f"{m.get('eyes_open', 0):.2f}",
                             f"{m.get('smile', 0):.2f}", p.reasons if keep else "",
-                            action if (not keep and p.remove) else ""])
+                            "" if keep else action])
         for p in failed:
             w.writerow(["", "ERROR", "", p.path, "", "", "", "", "", "", "", "", p.error, ""])
     return out_path

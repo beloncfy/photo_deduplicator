@@ -5,8 +5,8 @@ This is the single source for the version number and release date. To publish a 
 add an entry at the TOP of CHANGELOG (newest first), then tag the release on GitHub (v1.0.1 ...).
 
 Each entry:
-    "version": "1.0.1",
-    "date":    "2027-01-15",                      # ISO date of the release
+    "version": "X.Y.Z",
+    "date":    "YYYY-MM-DD",                      # ISO date of the release
     "title":   {"en": "...", "zh": "..."},        # short headline (optional)
     "changes": {"en": ["...", ...], "zh": ["...", ...]},   # one line per change
 A language without text falls back to English.
@@ -19,6 +19,49 @@ from typing import Dict, List
 PER_PAGE = 1   # versions per page in the Changelog window
 
 CHANGELOG: List[dict] = [
+    {
+        "version": "1.0.5",
+        "date": "2026-12-24",
+        "title": {"en": "Several best shots, Settings and graphics card support",
+                  "zh": "多张最佳照片、设置和显卡支持"},
+        "changes": {
+            "en": [
+                "Mark two or more photos of a group as best shot to keep them all, for example when Loose "
+                "similarity puts different photos in one group.",
+                "Unmark a best shot at any time, in the list or in the large preview. Each group keeps at least one.",
+                "Much better face check: a new AI face model, running on your computer, tells closed eyes, puckered "
+                "lips, smiles and where people look far more reliably. It replaces the old eye and smile detectors, "
+                "which often took closed eyes for open ones.",
+                "Best shot with several people: larger people now count more. The photo where most of the large "
+                "people look at the camera with eyes open wins, then smiles decide; small faces in the background "
+                "only break ties.",
+                "Reset button on a group: goes back to the best shot chosen by the app.",
+                "Photos with nothing similar are now marked as best shot too.",
+                "The Remove tick box and \"Set as best\" are replaced by a single mark / unmark button.",
+                "Redesigned drop-down menus for the clean-up action and the language, with icons and short "
+                "explanations.",
+                "New Settings page: use an Nvidia, AMD or Intel graphics card (through OpenCL) for the face search. "
+                "Auto, the default, uses the card only if it is faster.",
+                "Faster scanning: quicker face search, and more photos analysed at once on processors with "
+                "more than 8 threads.",
+                "Windows now fit smaller screens and Windows display scaling. The Changelog, About and Settings "
+                "windows can be resized and scroll when needed, and so does the sidebar.",
+            ],
+            "zh": [
+                "可将同一组中的两张或多张照片标为最佳照片，全部保留，适用于「宽松」模式把不同照片归为一组的情况。",
+                "可随时在列表或大图预览中取消最佳标记；每组至少保留一张。",
+                "人脸判断大幅改进：全新的 AI 人脸模型在你的电脑上运行，能更可靠地识别闭眼、噘嘴、微笑和视线方向，取代经常把闭眼误判为睁眼的旧检测器。",
+                "多人照片的最佳选择：画面中较大的人物权重更高。优先选择大多数主要人物看向镜头并睁眼的照片，其次比较微笑；背景中的小人脸仅在其他条件相当时起作用。",
+                "照片组新增「重置」按钮：恢复为应用自动选择的最佳照片。",
+                "没有相似照片的照片现在也标为最佳照片。",
+                "「删除」勾选框和「设为最佳」按钮合并为一个标记 / 取消按钮。",
+                "重新设计清理方式和语言下拉菜单，加入图标和简短说明。",
+                "新增「设置」页面：可使用 Nvidia、AMD 或 Intel 显卡（通过 OpenCL）搜索人脸。默认为「自动」，仅在显卡更快时使用。",
+                "扫描更快：加快人脸搜索，并在超过 8 线程的处理器上同时分析更多照片。",
+                "窗口现在适应较小的屏幕和 Windows 显示缩放。更新日志、「关于」和「设置」窗口可调整大小，并在需要时滚动；侧边栏也可滚动。",
+            ],
+        },
+    },
     {
         "version": "1.0.1",
         "date": "2026-12-20",

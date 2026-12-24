@@ -29,12 +29,13 @@ jobs:
       - name: Build exe
         run: >
           pyinstaller --noconfirm --clean --onefile --windowed --name PhotoDeduplicator --collect-all customtkinter
-          --collect-data cv2 --collect-all pillow_heif --hidden-import send2trash
+          --add-data "models;models" --collect-all pillow_heif --hidden-import send2trash
           photo_dedup_gui.py
       - name: Smoke test (CLI engine on a generated image set)
         run: |
           python -c "from PIL import Image; import pillow_heif; pillow_heif.register_heif_opener(); im=Image.radial_gradient('L').resize((800,800)).convert('RGB'); import os; os.makedirs('t',exist_ok=True); im.save('t/a.jpg'); im.save('t/b.png'); im.save('t/c.heic')"
           python dedup_core.py t
+          python -c "import numpy as np, faces; faces._networks(); print('face models load, faces in a blank photo:', len(faces.find(np.zeros((600, 800, 3), np.uint8))))"
       - uses: actions/upload-artifact@v4
         with:
           name: PhotoDeduplicator-windows
