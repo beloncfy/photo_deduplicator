@@ -103,10 +103,10 @@ api() {
   curl -fsSL -H "Accept: application/vnd.github+json" "$url" 2>/dev/null || true
 }
 json_first() {      # first value of a JSON string field, e.g. json_first status
-  grep -oE "\"$1\": *\"[^\"]*\"" | head -1 | sed -E 's/.*: *"([^"]*)"/\1/'
+  grep -oE "\"$1\": *\"[^\"]*\"" | head -1 | sed -E 's/.*: *"([^"]*)"/\1/' || true
 }
 release_exe_url() {  # download URL of the .exe attached to the release, if any
-  api "releases/tags/$1" | grep -oE '"browser_download_url": *"[^"]*\.exe"' | head -1 | sed -E 's/.*: *"([^"]*)"/\1/'
+  api "releases/tags/$1" | grep -oE '"browser_download_url": *"[^"]*\.exe"' | head -1 | sed -E 's/.*: *"([^"]*)"/\1/' || true
 }
 # ---- the locally built .exe -------------------------------------------------------------------
 exe_usable() {   # is there a local .exe that matches the code? Says why not.
@@ -196,6 +196,18 @@ offer_exe_for_released() {   # version already released: put a newly built .exe 
   upload_local_exe "$TAG"
 }
 
+release_missing() {  # true only if GitHub clearly answers that there is no Release for tag $1
+  local url="$API_URL/repos/$(repo_slug)/releases/tags/$1" code
+  if [ -n "$TOKEN" ]; then code="$(gh_curl -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
+  else code="$(curl -sSL -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"; fi
+  [ "$code" = 404 ]
+}
+build_state() {      # "status conclusion" of the newest build of tag $1, e.g. "completed failure"
+  local run
+  run="$(api "actions/runs?branch=$1&per_page=1")"
+  echo "$(printf '%s' "$run" | json_first status) $(printf '%s' "$run" | json_first conclusion)"
+}
+
 wait_for_release() {
   local tag="$1" slug status concl url i
   slug="$(repo_slug)"
@@ -209,7 +221,8 @@ wait_for_release() {
       echo "     $url"
       return 0
     fi
-    run="$(api "actions/runs?branch=$tag&per_page=1")"
+    # only the build of this commit: an earlier, failed one must not count
+    run="$(api "actions/runs?branch=$tag&head_sha=$(git rev-list -n1 "$tag")&per_page=1")"
     status="$(printf '%s' "$run" | json_first status)"
     concl="$(printf '%s' "$run" | json_first conclusion)"
     if [ "$status" = "completed" ] && [ "$concl" != "success" ]; then
@@ -229,7 +242,7 @@ if [ "$STATUS_ONLY" = 1 ]; then
   if tag_on_github "$TAG"; then
     url="$(release_exe_url "$TAG")"
     if [ -n "$url" ]; then ok "$TAG is released: https://github.com/$(repo_slug)/releases/tag/$TAG"
-    else warn "$TAG is tagged on GitHub, but its release .exe is not there (yet). See https://github.com/$(repo_slug)/actions"; fi
+    else warn "$TAG is tagged on GitHub but NOT released (build: $(build_state "$TAG")). Run ./git_push.sh to retry."; fi
   else
     warn "$TAG is not released yet. Run ./git_push.sh to publish it."
   fi
@@ -289,7 +302,8 @@ echo
 if [ "$DRY_RUN" = 1 ]; then
   git reset -q
   if [ -n "$TAG" ] && [ "$RELEASE" != no ]; then
-    if tag_on_github "$TAG"; then say "Release: $TAG is already published - no new release."
+    if tag_on_github "$TAG" && release_missing "$TAG"; then say "Release: $TAG has no Release yet - a real run would offer to build it again."
+    elif tag_on_github "$TAG"; then say "Release: $TAG is already published - no new release."
     else say "Release: $TAG is new - a real run would offer to publish it (GitHub builds the .exe)."; fi
     if exe_usable; then say "Local .exe: $LOCAL_EXE is up to date - it would become the release download."; fi
   fi
@@ -348,14 +362,28 @@ fi
 [ -n "$TAG" ] || { warn "No version found in changelog.py - no release published."; exit 0; }
 [ "$RELEASE" = no ] && exit 0
 
+RETRY=0
 if tag_on_github "$TAG"; then
-  ok "Version $VERSION is already released (https://github.com/$(repo_slug)/releases/tag/$TAG)."
-  offer_exe_for_released || exit 1
-  exit 0
+  if release_missing "$TAG"; then       # the tag is there, but its build never made a Release
+    state="$(build_state "$TAG")"
+    case "$state" in
+      completed*) RETRY=1 ;;
+      *) warn "$TAG is not released yet: GitHub is still building it. See https://github.com/$(repo_slug)/actions"; exit 0 ;;
+    esac
+  else
+    ok "Version $VERSION is already released (https://github.com/$(repo_slug)/releases/tag/$TAG)."
+    offer_exe_for_released || exit 1
+    exit 0
+  fi
 fi
 
 echo
-say "Version $VERSION (from changelog.py) has not been released yet."
+if [ "$RETRY" = 1 ]; then
+  warn "$TAG was pushed before, but no Release was created (build: ${state#completed })."
+  say "The tag can be moved to your latest commit so that GitHub builds it again."
+else
+  say "Version $VERSION (from changelog.py) has not been released yet."
+fi
 WITH_EXE=0
 if exe_usable; then
   WITH_EXE=1
@@ -370,12 +398,17 @@ if [ "$RELEASE" = ask ]; then
   fi
 fi
 
+FORCE=()
+if [ "$RETRY" = 1 ]; then
+  git tag -d "$TAG" >/dev/null 2>&1 || true
+  FORCE=(--force)
+fi
 if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
   [ "$(git rev-list -n1 "$TAG")" = "$(git rev-parse HEAD)" ] || die "A local tag $TAG exists on an older commit. Delete it with: git tag -d $TAG   and run again."
 else
   git tag -a "$TAG" -m "Photo Deduplicator $VERSION"
 fi
-git push -q "$REMOTE" "$TAG" || die "Could not push the tag $TAG."
+git push -q ${FORCE[@]+"${FORCE[@]}"} "$REMOTE" "refs/tags/$TAG" || die "Could not push the tag $TAG."
 ok "Tag $TAG pushed - the release build has started."
 
 if [ "$WITH_EXE" = 1 ]; then
